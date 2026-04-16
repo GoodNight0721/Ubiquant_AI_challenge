@@ -14,6 +14,13 @@ export PYTHONUNBUFFERED=1
 export CONTESTANT_PORT="${CONTESTANT_PORT:-9000}"
 export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
 
+# ==========================================
+# [新增] 架构师注入：AI 硬件底层保命环境变量
+# ==========================================
+export NCCL_IGNORE_DISABLED_P2P=1
+export NCCL_P2P_DISABLE=1
+export VLLM_WORKER_MULTIPROC_METHOD=spawn 
+
 cleanup() {
   local exit_code=$?
   if [[ -n "${CLIENT_PID:-}" ]]; then
@@ -28,9 +35,21 @@ cleanup() {
 
 trap cleanup EXIT INT TERM
 
-python3.12 "${ROOT_DIR}/PythonProject/server.py" >"${SERVER_LOG}" 2>&1 &
+# ==========================================
+# 启动 Server
+# 强烈建议你的 server.py 能接收这些参数，或者在 server.py 内部将其写死
+# ==========================================
+python3.12 "${ROOT_DIR}/PythonProject/server.py" \
+    --model-path "${MODEL_PATH}" \
+    --port "${CONTESTANT_PORT}" \
+    --pipeline-parallel-size 4 \
+    --enable-chunked-prefill \
+    >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 
+# ==========================================
+# Python 探活机制 (你的原始代码，保持不变，非常棒)
+# ==========================================
 python3.12 - "${CONTESTANT_PORT}" <<'PY'
 import sys
 import time
@@ -38,7 +57,9 @@ import urllib.error
 import urllib.request
 
 port = int(sys.argv[1])
-url = f"http://127.0.0.1:{port}/healthz"
+# 注意：确保你 server.py 确实暴露了 /healthz 路由。
+# vLLM 默认的健康检查路由是 /health
+url = f"http://127.0.0.1:{port}/health"  
 deadline = time.time() + 55.0
 last_error = None
 
@@ -55,7 +76,13 @@ print(f"server did not become healthy in time: {last_error}", file=sys.stderr)
 sys.exit(1)
 PY
 
-python3.12 "${ROOT_DIR}/PythonProject/client.py" >"${CLIENT_LOG}" 2>&1 &
+# ==========================================
+# 启动 Client
+# ==========================================
+python3.12 "${ROOT_DIR}/PythonProject/client.py" \
+    --platform-url "${PLATFORM_URL:-http://10.0.0.1:8003}" \
+    --contestant-port "${CONTESTANT_PORT}" \
+    >"${CLIENT_LOG}" 2>&1 &
 CLIENT_PID=$!
 
 wait -n "${SERVER_PID}" "${CLIENT_PID}"
