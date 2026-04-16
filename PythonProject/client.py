@@ -1,45 +1,67 @@
 #!/usr/bin/env python3
 """
-Generate-only local mock competition client.
+Submission-ready offline evaluation client.
 
-Current architecture:
-- Platform (mock): http://127.0.0.1:8003
-- Inference service (your local Flask): http://127.0.0.1:8000
-
-This client:
-- Registers to the mock platform
-- Queries / asks / submits
-- Only processes generate_until tasks
-- Calls local HTTP inference API instead of loading model itself
+This process is the task scheduler / bidder:
+- registers to the platform
+- polls /query
+- selectively asks for tasks
+- calls the local inference service for all supported request types
+- submits results back to the platform
 """
 
+import json
 import os
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import requests
 
-# =========================
-# Environment / constants
-# =========================
 
-PLATFORM_URL = os.environ.get("PLATFORM_URL", "http://127.0.0.1:8003").rstrip("/")
-INFERENCE_URL = os.environ.get("INFERENCE_URL", "http://127.0.0.1:8000").rstrip("/")
+def _load_contest_config() -> dict[str, Any]:
+    config_path = os.environ.get("CONFIG_PATH", "").strip()
+    if not config_path:
+        return {}
+
+    path = Path(config_path)
+    if not path.exists():
+        print(f"[config] CONFIG_PATH does not exist: {config_path}", flush=True)
+        return {}
+
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+CONFIG = _load_contest_config()
+PLATFORM_URL = os.environ.get("PLATFORM_URL", str(CONFIG.get("platform_url", "http://127.0.0.1:8003"))).rstrip("/")
+CONTESTANT_PORT = int(os.environ.get("CONTESTANT_PORT") or CONFIG.get("contestant_port", 9000))
+INFERENCE_URL = os.environ.get("INFERENCE_URL", f"http://127.0.0.1:{CONTESTANT_PORT}").rstrip("/")
 
 TEAM_NAME = os.environ.get("TEAM_NAME", "team_baseline")
 TEAM_TOKEN = os.environ.get("TEAM_TOKEN", "baseline_token")
 
-HTTP_TIMEOUT = 30
-INFERENCE_TIMEOUT = 180
-SUBMIT_TIMEOUT = 120
-SLEEP_WHEN_EMPTY = 0.5
-PRINT_EVERY_N_TASKS = 5
+HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "30"))
+INFERENCE_TIMEOUT = float(os.environ.get("INFERENCE_TIMEOUT", "600"))
+SUBMIT_TIMEOUT = float(os.environ.get("SUBMIT_TIMEOUT", "120"))
+SLEEP_WHEN_EMPTY = float(os.environ.get("SLEEP_WHEN_EMPTY", "0.5"))
+PRINT_EVERY_N_TASKS = int(os.environ.get("PRINT_EVERY_N_TASKS", "5"))
 MAX_CONSECUTIVE_ERRORS = int(os.environ.get("MAX_CONSECUTIVE_ERRORS", "20"))
+MIN_REWARD_FILTER = float(os.environ.get("MIN_REWARD_FILTER", "0"))
 
-# =========================
-# Stats
-# =========================
+
+def _parse_set_env(name: str, default: str = "") -> set[str]:
+    raw = os.environ.get(name, default).strip()
+    if not raw:
+        return set()
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+ALLOWED_TYPES = _parse_set_env("ALLOWED_TYPES", "")
+ALLOWED_SLAS = _parse_set_env("ALLOWED_SLAS", "")
+CONTEST_DURATION_S = float(os.environ.get("CONTEST_DURATION_S") or CONFIG.get("duration_s", 0))
+
 
 @dataclass
 class Stats:
@@ -64,9 +86,6 @@ class Stats:
             f"| submit_rate={rate:.3f}/s"
         )
 
-# =========================
-# HTTP helpers
-# =========================
 
 platform_session = requests.Session()
 inference_session = requests.Session()
@@ -76,8 +95,8 @@ def safe_platform_post(path: str, payload: dict[str, Any], timeout: float = HTTP
     url = f"{PLATFORM_URL}{path}"
     try:
         return platform_session.post(url, json=payload, timeout=timeout)
-    except requests.RequestException as e:
-        print(f"[platform][POST {path}] error: {e}")
+    except requests.RequestException as exc:
+        print(f"[platform][POST {path}] error: {exc}", flush=True)
         return None
 
 
@@ -85,8 +104,8 @@ def safe_platform_get(path: str, timeout: float = HTTP_TIMEOUT):
     url = f"{PLATFORM_URL}{path}"
     try:
         return platform_session.get(url, timeout=timeout)
-    except requests.RequestException as e:
-        print(f"[platform][GET {path}] error: {e}")
+    except requests.RequestException as exc:
+        print(f"[platform][GET {path}] error: {exc}", flush=True)
         return None
 
 
@@ -94,25 +113,22 @@ def safe_inference_post(path: str, payload: dict[str, Any], timeout: float = INF
     url = f"{INFERENCE_URL}{path}"
     try:
         return inference_session.post(url, json=payload, timeout=timeout)
-    except requests.RequestException as e:
-        print(f"[inference][POST {path}] error: {e}")
+    except requests.RequestException as exc:
+        print(f"[inference][POST {path}] error: {exc}", flush=True)
         return None
 
-
-# =========================
-# Platform API
-# =========================
 
 def register(name: str, token: str) -> bool:
     resp = safe_platform_post("/register", {"name": name, "token": token})
     if resp is None:
         return False
+
     try:
         resp.raise_for_status()
-        print(f"[register] {resp.json()}")
+        print(f"[register] {resp.json()}", flush=True)
         return True
-    except Exception as e:
-        print(f"[register] failed: {e} | body={resp.text}")
+    except Exception as exc:
+        print(f"[register] failed: {exc} | body={resp.text}", flush=True)
         return False
 
 
@@ -128,7 +144,7 @@ def query_task(token: str, stats: Stats):
         return None
 
     if resp.status_code == 429:
-        print("[query] rate limited, slowing down")
+        print("[query] rate limited, slowing down", flush=True)
         time.sleep(0.2)
         return None
 
@@ -140,12 +156,13 @@ def query_task(token: str, stats: Stats):
             f"type={overview.get('eval_request_type', 'N/A')} "
             f"sla={overview.get('target_sla', 'N/A')} "
             f"reward={overview.get('target_reward', 'N/A')} "
-            f"timeout={overview.get('eval_timeout_s', 'N/A')}"
+            f"timeout={overview.get('eval_timeout_s', 'N/A')}",
+            flush=True,
         )
         return overview
-    except Exception as e:
+    except Exception as exc:
         stats.errors += 1
-        print(f"[query] failed: {e} | body={resp.text}")
+        print(f"[query] failed: {exc} | body={resp.text}", flush=True)
         return None
 
 
@@ -160,7 +177,7 @@ def ask_task(token: str, task_id: int, sla: str, stats: Stats):
         resp.raise_for_status()
         result = resp.json()
         status = result.get("status")
-        print(f"[ask] task={task_id} status={status}")
+        print(f"[ask] task={task_id} status={status}", flush=True)
 
         if status == "accepted":
             stats.accepted += 1
@@ -170,9 +187,9 @@ def ask_task(token: str, task_id: int, sla: str, stats: Stats):
             stats.ask_closed += 1
 
         return result
-    except Exception as e:
+    except Exception as exc:
         stats.errors += 1
-        print(f"[ask] failed: {e} | body={resp.text}")
+        print(f"[ask] failed: {exc} | body={resp.text}", flush=True)
         return None
 
 
@@ -188,12 +205,12 @@ def submit_task(name: str, token: str, task_data: dict[str, Any], stats: Stats) 
 
     try:
         resp.raise_for_status()
-        print(f"[submit] {resp.json()}")
+        print(f"[submit] {resp.json()}", flush=True)
         stats.submitted += 1
         return True
-    except Exception as e:
+    except Exception as exc:
         stats.errors += 1
-        print(f"[submit] failed: {e} | body={resp.text}")
+        print(f"[submit] failed: {exc} | body={resp.text}", flush=True)
         return False
 
 
@@ -201,56 +218,51 @@ def print_leaderboard():
     resp = safe_platform_get("/leaderboard")
     if resp is None:
         return
+
     try:
         resp.raise_for_status()
         lb = resp.json()
-        print("=" * 80)
-        print("Leaderboard:")
+        print("=" * 80, flush=True)
+        print("Leaderboard:", flush=True)
         for entry in lb.get("leaderboard", []):
             print(
                 f"  rank={entry['rank']:>2} "
                 f"name={entry['name']:<20} "
                 f"score={entry['score']:<8} "
                 f"completed={entry['tasks_completed']:<4} "
-                f"accepted={entry['tasks_accepted']:<4}"
+                f"accepted={entry['tasks_accepted']:<4}",
+                flush=True,
             )
-        print("=" * 80)
-    except Exception as e:
-        print(f"[leaderboard] failed: {e} | body={resp.text}")
+        print("=" * 80, flush=True)
+    except Exception as exc:
+        print(f"[leaderboard] failed: {exc} | body={resp.text}", flush=True)
 
-
-# =========================
-# Inference-side engine
-# =========================
 
 class LocalAPIEngine:
-    """
-    Calls your local Flask inference service:
-    - GET  /v1/models
-    - POST /v1/completions
-    """
-
     def __init__(self, base_url: str):
         self.base_url = base_url.rstrip("/")
 
     def healthcheck(self) -> bool:
         try:
-            resp = inference_session.get(f"{self.base_url}/v1/models", timeout=20)
+            resp = inference_session.get(f"{self.base_url}/healthz", timeout=20)
             resp.raise_for_status()
-            print(f"[engine] models={resp.json()}")
+            print(f"[engine] health={resp.json()}", flush=True)
             return True
-        except Exception as e:
-            print(f"[engine] healthcheck failed: {e}")
+        except Exception as exc:
+            print(f"[engine] healthcheck failed: {exc}", flush=True)
             return False
 
     def generate_until(self, prompt: str, gen_kwargs: dict[str, Any]) -> str:
-        max_tokens = int(gen_kwargs.get("max_gen_toks", 64) or 64)
-        temperature = float(gen_kwargs.get("temperature", 0.0) or 0.0)
-
         payload = {
             "prompt": prompt,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
+            "max_tokens": int(gen_kwargs.get("max_gen_toks", 256) or 256),
+            "temperature": float(gen_kwargs.get("temperature", 0.0) or 0.0),
+            "top_p": float(gen_kwargs.get("top_p", 1.0) or 1.0),
+            "top_k": int(gen_kwargs.get("top_k", 0) or 0),
+            "repetition_penalty": float(gen_kwargs.get("repetition_penalty", 1.0) or 1.0),
+            "frequency_penalty": float(gen_kwargs.get("frequency_penalty", 0.0) or 0.0),
+            "presence_penalty": float(gen_kwargs.get("presence_penalty", 0.0) or 0.0),
+            "stop": gen_kwargs.get("until", []) or [],
         }
 
         resp = safe_inference_post("/v1/completions", payload, timeout=INFERENCE_TIMEOUT)
@@ -260,40 +272,59 @@ class LocalAPIEngine:
         try:
             resp.raise_for_status()
             data = resp.json()
-            text = data["choices"][0]["text"]
-            return text
-        except Exception as e:
-            print(f"[engine] completion parse failed: {e} | body={resp.text}")
+            return str(data["choices"][0]["text"])
+        except Exception as exc:
+            print(f"[engine] completion parse failed: {exc} | body={resp.text}", flush=True)
             return ""
 
     def score_continuation(self, prompt: str, continuation: str) -> float:
-        # Not implemented in current local Flask service.
-        return 0.0
+        payload = {
+            "prompt": prompt,
+            "continuation": continuation,
+        }
+        resp = safe_inference_post("/v1/loglikelihood", payload, timeout=INFERENCE_TIMEOUT)
+        if resp is None:
+            return float("-inf")
+
+        try:
+            resp.raise_for_status()
+            return float(resp.json()["logprob"])
+        except Exception as exc:
+            print(f"[engine] loglikelihood parse failed: {exc} | body={resp.text}", flush=True)
+            return float("-inf")
 
     def score_rolling(self, text: str) -> float:
-        # Not implemented in current local Flask service.
-        return 0.0
+        payload = {
+            "prompt": text,
+        }
+        resp = safe_inference_post("/v1/loglikelihood_rolling", payload, timeout=INFERENCE_TIMEOUT)
+        if resp is None:
+            return float("-inf")
 
+        try:
+            resp.raise_for_status()
+            return float(resp.json()["logprob"])
+        except Exception as exc:
+            print(f"[engine] rolling parse failed: {exc} | body={resp.text}", flush=True)
+            return float("-inf")
 
-# =========================
-# Task policy
-# =========================
 
 def should_accept_overview(overview: dict[str, Any]) -> tuple[bool, str]:
-    """
-    Overview-stage filter.
-    For now: only accept generate_until tasks because your inference service
-    currently supports /v1/completions only.
-    """
     task_type = str(overview.get("eval_request_type") or "")
-    reward_raw = overview.get("target_reward")
+    reward = float(overview.get("target_reward") or 0.0)
     sla = str(overview.get("target_sla") or "")
-    reward = float(reward_raw) if reward_raw is not None else 0.0
 
-    if task_type != "generate_until":
-        return False, f"skip non-generate task type={task_type}"
+    if ALLOWED_TYPES and task_type not in ALLOWED_TYPES:
+        return False, f"skip disallowed type={task_type}"
+    if ALLOWED_SLAS and sla not in ALLOWED_SLAS:
+        return False, f"skip disallowed sla={sla}"
+    if reward < MIN_REWARD_FILTER:
+        return False, f"skip low reward={reward}"
 
-    return True, f"accept generate task (sla={sla}, reward={reward})"
+    if task_type not in {"generate_until", "loglikelihood", "loglikelihood_rolling"}:
+        return False, f"skip unsupported type={task_type}"
+
+    return True, f"accept type={task_type} sla={sla} reward={reward}"
 
 
 def should_process_task(task: dict[str, Any]) -> tuple[bool, str]:
@@ -301,17 +332,16 @@ def should_process_task(task: dict[str, Any]) -> tuple[bool, str]:
     if not messages:
         return False, "empty task"
 
-    task_type = str(messages[0].get("eval_request_type") or "")
+    types = {str(msg.get("eval_request_type") or "") for msg in messages}
+    if len(types) != 1:
+        return False, f"mixed request types={sorted(types)}"
 
-    if task_type == "generate_until":
-        return True, "process generate task"
+    task_type = next(iter(types))
+    if task_type not in {"generate_until", "loglikelihood", "loglikelihood_rolling"}:
+        return False, f"unsupported type={task_type}"
 
-    return False, f"skip unsupported type={task_type}"
+    return True, f"process type={task_type} messages={len(messages)}"
 
-
-# =========================
-# Fill responses
-# =========================
 
 def fill_responses(task: dict[str, Any], engine: LocalAPIEngine) -> dict[str, Any]:
     for msg in task.get("messages", []):
@@ -321,80 +351,91 @@ def fill_responses(task: dict[str, Any], engine: LocalAPIEngine) -> dict[str, An
             gen_kwargs = msg.get("eval_gen_kwargs", {}) or {}
             prompt = msg.get("prompt", "")
             print(
-                f"    [fill] generate_until "
-                f"prompt_len={len(prompt)} "
-                f"max_gen_toks={gen_kwargs.get('max_gen_toks')}"
+                f"    [fill] generate_until prompt_len={len(prompt)} "
+                f"max_gen_toks={gen_kwargs.get('max_gen_toks')}",
+                flush=True,
             )
             msg["response"] = engine.generate_until(prompt, gen_kwargs)
             msg["accuracy"] = None
 
         elif req_type == "loglikelihood":
-            # Placeholder, not used in current mock flow.
             prompt = msg.get("prompt", "")
             continuation = msg.get("eval_continuation", "")
-            print(f"    [fill] loglikelihood continuation={continuation!r}")
+            print(
+                f"    [fill] loglikelihood prompt_len={len(prompt)} "
+                f"continuation_len={len(continuation)}",
+                flush=True,
+            )
             msg["response"] = None
             msg["accuracy"] = engine.score_continuation(prompt, continuation)
 
         elif req_type == "loglikelihood_rolling":
             prompt = msg.get("prompt", "")
-            print(f"    [fill] rolling prompt_len={len(prompt)}")
+            print(f"    [fill] rolling prompt_len={len(prompt)}", flush=True)
             msg["response"] = None
             msg["accuracy"] = engine.score_rolling(prompt)
 
         else:
-            msg["response"] = ""
+            msg["response"] = None
             msg["accuracy"] = None
 
     return task
 
 
-# =========================
-# Main loop
-# =========================
+def _contest_time_over(start_time: float) -> bool:
+    if CONTEST_DURATION_S <= 0:
+        return False
+    return (time.time() - start_time) >= CONTEST_DURATION_S
+
 
 def main():
-    print("=" * 80)
-    print("Generate-only local mock client")
-    print("=" * 80)
-    print(f"[config] PLATFORM_URL={PLATFORM_URL}")
-    print(f"[config] INFERENCE_URL={INFERENCE_URL}")
-    print(f"[config] TEAM_NAME={TEAM_NAME}")
+    print("=" * 80, flush=True)
+    print("Submission-ready offline evaluation client", flush=True)
+    print("=" * 80, flush=True)
+    print(f"[config] PLATFORM_URL={PLATFORM_URL}", flush=True)
+    print(f"[config] INFERENCE_URL={INFERENCE_URL}", flush=True)
+    print(f"[config] TEAM_NAME={TEAM_NAME}", flush=True)
+    print(f"[config] CONTEST_DURATION_S={CONTEST_DURATION_S}", flush=True)
 
     engine = LocalAPIEngine(INFERENCE_URL)
     if not engine.healthcheck():
-        print("[fatal] inference service is not ready, exiting.")
+        print("[fatal] inference service is not ready, exiting.", flush=True)
         return
 
     if not register(TEAM_NAME, TEAM_TOKEN):
-        print("[fatal] register failed, exiting.")
+        print("[fatal] register failed, exiting.", flush=True)
         return
 
     stats = Stats()
+    contest_start = time.time()
     consecutive_errors = 0
 
     while True:
+        if _contest_time_over(contest_start):
+            print("[info] contest duration reached, exiting.", flush=True)
+            break
+
         overview = query_task(TEAM_TOKEN, stats)
         if overview is None:
             time.sleep(SLEEP_WHEN_EMPTY)
             continue
 
-        task_id = overview["task_id"]
-        target_sla = overview["target_sla"]
+        task_id = int(overview["task_id"])
+        target_sla = str(overview["target_sla"])
 
         accept, reason = should_accept_overview(overview)
         if not accept:
-            print(f"[policy-overview] skip task={task_id} | {reason}")
+            print(f"[policy-overview] skip task={task_id} | {reason}", flush=True)
             time.sleep(0.05)
             continue
 
-        print(f"[policy-overview] accept task={task_id} | {reason}")
+        print(f"[policy-overview] accept task={task_id} | {reason}", flush=True)
 
         result = ask_task(TEAM_TOKEN, task_id, target_sla, stats)
         if result is None:
             consecutive_errors += 1
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                print("[fatal] too many consecutive errors, exiting.")
+                print("[fatal] too many consecutive errors, exiting.", flush=True)
                 break
             time.sleep(0.2)
             continue
@@ -406,34 +447,31 @@ def main():
 
         task = result["task"]
         process, process_reason = should_process_task(task)
-        print(f"[policy-task] {process_reason}")
+        print(f"[policy-task] {process_reason}", flush=True)
 
         if not process:
-            print("[policy-task] unsupported task after ask, skipping submit for now.")
+            print("[policy-task] unsupported task after ask, skipping submit.", flush=True)
             time.sleep(0.1)
             continue
 
         try:
             t0 = time.time()
             task = fill_responses(task, engine)
-            print(f"[inference] task done in {time.time() - t0:.2f}s")
-        except Exception as e:
+            print(f"[inference] task done in {time.time() - t0:.2f}s", flush=True)
+        except Exception as exc:
             stats.errors += 1
             consecutive_errors += 1
-            print(f"[inference] failed: {e}")
+            print(f"[inference] failed: {exc}", flush=True)
             if consecutive_errors >= MAX_CONSECUTIVE_ERRORS:
-                print("[fatal] too many consecutive errors during inference, exiting.")
+                print("[fatal] too many consecutive errors during inference, exiting.", flush=True)
                 break
             continue
 
         ok = submit_task(TEAM_NAME, TEAM_TOKEN, task, stats)
-        if ok:
-            consecutive_errors = 0
-        else:
-            consecutive_errors += 1
+        consecutive_errors = 0 if ok else consecutive_errors + 1
 
         if stats.submitted > 0 and stats.submitted % PRINT_EVERY_N_TASKS == 0:
-            print(stats.summary())
+            print(stats.summary(), flush=True)
             print_leaderboard()
 
         time.sleep(0.02)
