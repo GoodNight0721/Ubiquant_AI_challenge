@@ -1,0 +1,19 @@
+{
+  "seed": 42,
+  "counts": {
+    "generate_until": 3000,
+    "loglikelihood": 6000,
+    "loglikelihood_rolling": 1000,
+    "total": 10000
+  },
+  "sources": {
+    "gsm8k": 1800,
+    "svamp": 700,
+    "mmlu": 3200,
+    "sciq": 1400,
+    "commonsenseqa": 1400,
+    "wikitext": 1000,
+    "bbh": 500
+  },
+  "output_dir": "sim_benchmark"
+}
