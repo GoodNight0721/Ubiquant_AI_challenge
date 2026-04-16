@@ -1,56 +1,88 @@
 #!/bin/bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENV_DIR="${VENV_DIR:-/tmp/contestant_env}"
+SERVER_LOG="${ROOT_DIR}/server.log"
+CLIENT_LOG="${ROOT_DIR}/client.log"
+
+if [[ -d "${VENV_DIR}" ]]; then
+  source "${VENV_DIR}/bin/activate"
+fi
+
+export PYTHONUNBUFFERED=1
+export CONTESTANT_PORT="${CONTESTANT_PORT:-9000}"
+export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
 
 # ==========================================
-# 第一步：激活环境 (使用你在 setup.sh 里建好的环境)
+# [新增] 架构师注入：AI 硬件底层保命环境变量
 # ==========================================
-source /tmp/contestant_env/bin/activate
-
-# ==========================================
-# 第二步：注入系统级优化环境变量 (瞬间完成)
-# ==========================================
-# 针对 PCIe 互联的优化，防止 NCCL 卡死
 export NCCL_IGNORE_DISABLED_P2P=1
-export NCCL_P2P_DISABLE=1  # 如果主板 P2P 有 bug，这行能救命
-# 优化 vLLM 在多卡间的调度
+export NCCL_P2P_DISABLE=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn 
 
-# ==========================================
-# 第三步：后台极速拉起推理引擎 (PP=4 策略)
-# ==========================================
-echo "Starting vLLM engine in background..."
+cleanup() {
+  local exit_code=$?
+  if [[ -n "${CLIENT_PID:-}" ]]; then
+    kill "${CLIENT_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${SERVER_PID:-}" ]]; then
+    kill "${SERVER_PID}" 2>/dev/null || true
+  fi
+  wait 2>/dev/null || true
+  exit "${exit_code}"
+}
 
-python3 -m vllm.entrypoints.openai.api_server \
-    --model $MODEL_PATH \
-    --port 8080 \
-    --tensor-parallel-size 1 \
+trap cleanup EXIT INT TERM
+
+# ==========================================
+# 启动 Server
+# 强烈建议你的 server.py 能接收这些参数，或者在 server.py 内部将其写死
+# ==========================================
+python3.12 "${ROOT_DIR}/PythonProject/server.py" \
+    --model-path "${MODEL_PATH}" \
+    --port "${CONTESTANT_PORT}" \
     --pipeline-parallel-size 4 \
     --enable-chunked-prefill \
-    --max-model-len 16384 \
-    --disable-log-requests &  # 结尾的 & 非常重要，让它在后台跑，不阻塞后续代码
-
-# 记录引擎的进程号，如果后面出问题可以杀掉它
-ENGINE_PID=$!
+    >"${SERVER_LOG}" 2>&1 &
+SERVER_PID=$!
 
 # ==========================================
-# 第四步：探活 (最长等 50 秒，留 10 秒给客户端启动)
+# Python 探活机制 (你的原始代码，保持不变，非常棒)
 # ==========================================
-echo "Waiting for vLLM to load weights and initialize..."
-for i in {1..50}; do
-    # 尝试访问 vLLM 的 health 接口
-    if curl -s http://localhost:8080/health > /dev/null; then
-        echo "vLLM Engine is ready!"
-        break
-    fi
-    echo "Waiting... $i/50 seconds"
-    sleep 1
-done
+python3.12 - "${CONTESTANT_PORT}" <<'PY'
+import sys
+import time
+import urllib.error
+import urllib.request
+
+port = int(sys.argv[1])
+# 注意：确保你 server.py 确实暴露了 /healthz 路由。
+# vLLM 默认的健康检查路由是 /health
+url = f"http://127.0.0.1:{port}/health"  
+deadline = time.time() + 55.0
+last_error = None
+
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception as exc:
+        last_error = exc
+        time.sleep(0.5)
+
+print(f"server did not become healthy in time: {last_error}", file=sys.stderr)
+sys.exit(1)
+PY
 
 # ==========================================
-# 第五步：启动你们团队自己写的选手调度 Client
+# 启动 Client
 # ==========================================
-echo "Starting Contestant Client..."
-# CONTESTANT_PORT 和 PLATFORM_URL 都是官方传入的环境变量
-python3 client_main.py \
-    --platform-url $PLATFORM_URL \
-    --contestant-port ${CONTESTANT_PORT:-9000} \
-    --engine-url "http://localhost:8080"
+python3.12 "${ROOT_DIR}/PythonProject/client.py" \
+    --platform-url "${PLATFORM_URL:-http://10.0.0.1:8003}" \
+    --contestant-port "${CONTESTANT_PORT}" \
+    >"${CLIENT_LOG}" 2>&1 &
+CLIENT_PID=$!
+
+wait -n "${SERVER_PID}" "${CLIENT_PID}"
