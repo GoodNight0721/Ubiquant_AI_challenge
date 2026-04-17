@@ -268,12 +268,19 @@ class TaskDispatcher:
                 if overview and self.should_accept(overview):
                     task_id = overview["task_id"]
                     sla = overview["target_sla"]
+                    
+                    # 【核心修改 1】：发起网络竞标前，提前预占水位！锁死异步竞态漏洞。
+                    self.current_inflight_load += 1
+                    
                     task_data = await self.client.ask_task(task_id, sla)
 
                     if task_data:
-                        self.current_inflight_load += 1
                         logger.info(f"📥 [ACCEPT] Task {task_id} ({sla}) | Inflight: {self.current_inflight_load}")
                         asyncio.create_task(self._process_task_wrapper(task_data))
+                    else:
+                        # 【核心修改 2】：竞标失败(或 TTL 过期)，退还预占的水位
+                        self.current_inflight_load -= 1
+                        logger.debug(f"⚠️ [REJECTED/FAILED] Task {task_id} missed. Load restored to {self.current_inflight_load}")
             except Exception as e:
                 logger.error(f"Error in dispatcher loop: {e}")
 
