@@ -19,14 +19,16 @@ export PLATFORM_URL="${PLATFORM_URL:-http://10.0.0.1:8003}"
 export MODEL_PATH="${MODEL_PATH:-/mnt/model/Qwen3-32B}"
 export CONFIG_PATH="${CONFIG_PATH:-/mnt/config/contest.json}"
 
-# 接收队名和 Token (依据 Q91) 
-export TEAM_NAME="${TEAM_NAME:-AI_Vanguard}"
-export TEAM_TOKEN="${TEAM_TOKEN:-YOUR_SECRET_TOKEN}"
+# ==========================================
+# [更新] 填入“啊对对对队”的具体凭据 
+# ==========================================
+export TEAM_NAME="${TEAM_NAME:-啊对对对队}"
+export TEAM_TOKEN="${TEAM_TOKEN:-763d6c21948d1fc1acdea211978e826d}"
 
 export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
 
 # ==========================================
-# [新增] 架构师注入：AI 硬件底层保命环境变量
+# 架构师注入：AI 硬件底层保命环境变量
 # ==========================================
 export NCCL_IGNORE_DISABLED_P2P=1
 export NCCL_P2P_DISABLE=1
@@ -58,7 +60,7 @@ python3.12 "${ROOT_DIR}/PythonProject/server.py" \
 SERVER_PID=$!
 
 # ==========================================
-# Python 探活机制 (60s 内启动要求) 
+# Python 探活机制 (60s 内启动要求 [cite: 171]) 
 # ==========================================
 python3.12 - "${CONTESTANT_PORT}" <<'PY'
 import sys
