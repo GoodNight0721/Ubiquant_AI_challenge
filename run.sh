@@ -51,7 +51,7 @@ trap cleanup EXIT INT TERM
 # ==========================================
 # 启动 Server (使用传入的 MODEL_PATH 和 PORT)
 # ==========================================
-python3.12 "${ROOT_DIR}/PythonProject/server.py" \
+python3.12 "${ROOT_DIR}/server.py" \
     --model-path "${MODEL_PATH}" \
     --port "${CONTESTANT_PORT}" \
     --pipeline-parallel-size 4 \
@@ -89,7 +89,7 @@ PY
 # ==========================================
 # 启动 Client (将所有环境变量透传给客户端)
 # ==========================================
-python3.12 "${ROOT_DIR}/PythonProject/client.py" \
+python3.12 "${ROOT_DIR}/client.py" \
     --platform-url "${PLATFORM_URL}" \
     --contestant-port "${CONTESTANT_PORT}" \
     --token "${TEAM_TOKEN}" \
