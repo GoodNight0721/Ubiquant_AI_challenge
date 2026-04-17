@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${VENV_DIR:-/tmp/contestant_env}"
 SERVER_LOG="${ROOT_DIR}/server.log"
 CLIENT_LOG="${ROOT_DIR}/client.log"
+SERVER_PID_FILE="${ROOT_DIR}/.server.pid"
+CLIENT_PID_FILE="${ROOT_DIR}/.client.pid"
 
 # 1. 严格遵守规范：激活虚拟环境 
 if [[ -d "${VENV_DIR}" ]]; then
@@ -66,6 +68,62 @@ print(f"[run.sh] torch_cuda={cuda_version}")
 print(f"[run.sh] vllm={version_or_error('vllm')}")
 PY
 
+cleanup_pid_file() {
+  local pid_file="$1"
+  local expected_cmd="$2"
+  if [[ ! -f "${pid_file}" ]]; then
+    return
+  fi
+
+  local pid
+  pid="$(cat "${pid_file}" 2>/dev/null || true)"
+  if [[ -n "${pid}" ]] && [[ -d "/proc/${pid}" ]]; then
+    local cmdline
+    cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    if [[ "${cmdline}" == *"${expected_cmd}"* ]]; then
+      echo "[run.sh] Stopping stale process ${pid} for ${expected_cmd}"
+      kill "${pid}" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        [[ ! -d "/proc/${pid}" ]] && break
+        sleep 0.5
+      done
+      if [[ -d "/proc/${pid}" ]]; then
+        echo "[run.sh] Force killing stale process ${pid}"
+        kill -9 "${pid}" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  rm -f "${pid_file}"
+}
+
+cleanup_port_conflicts() {
+  local target_port="$1"
+  if ! command -v lsof >/dev/null 2>&1; then
+    return
+  fi
+
+  local pids
+  pids="$(lsof -ti "tcp:${target_port}" -sTCP:LISTEN 2>/dev/null || true)"
+  for pid in ${pids}; do
+    [[ -z "${pid}" ]] && continue
+    local cmdline
+    cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    if [[ "${cmdline}" == *"${ROOT_DIR}/server.py"* ]] || [[ "${cmdline}" == *"${ROOT_DIR}/client.py"* ]]; then
+      echo "[run.sh] Reclaiming port ${target_port} from stale repo process ${pid}"
+      kill "${pid}" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        [[ ! -d "/proc/${pid}" ]] && break
+        sleep 0.5
+      done
+      if [[ -d "/proc/${pid}" ]]; then
+        echo "[run.sh] Force killing stale repo process ${pid}"
+        kill -9 "${pid}" 2>/dev/null || true
+      fi
+    fi
+  done
+}
+
 cleanup() {
   local exit_code=$?
   if [[ -n "${CLIENT_PID:-}" ]]; then
@@ -75,10 +133,17 @@ cleanup() {
     kill "${SERVER_PID}" 2>/dev/null || true
   fi
   wait 2>/dev/null || true
+  rm -f "${SERVER_PID_FILE}" "${CLIENT_PID_FILE}"
   exit "${exit_code}"
 }
 
 trap cleanup EXIT INT TERM
+
+cleanup_pid_file "${SERVER_PID_FILE}" "${ROOT_DIR}/server.py"
+cleanup_pid_file "${CLIENT_PID_FILE}" "${ROOT_DIR}/client.py"
+cleanup_port_conflicts "${CONTESTANT_PORT}"
+: > "${SERVER_LOG}"
+: > "${CLIENT_LOG}"
 
 # ==========================================
 # 启动 Server (使用传入的 MODEL_PATH 和 PORT)
@@ -91,6 +156,7 @@ python3.12 "${ROOT_DIR}/server.py" \
     --enable-chunked-prefill \
     >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
+echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
 
 # ==========================================
 # Python 探活机制 (60s 内启动要求 [cite: 171]) 
@@ -137,5 +203,6 @@ python3.12 "${ROOT_DIR}/client.py" \
     --team-name "${TEAM_NAME}" \
     >"${CLIENT_LOG}" 2>&1 &
 CLIENT_PID=$!
+echo "${CLIENT_PID}" > "${CLIENT_PID_FILE}"
 
 wait -n "${SERVER_PID}" "${CLIENT_PID}"
