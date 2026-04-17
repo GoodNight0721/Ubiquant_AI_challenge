@@ -9,11 +9,8 @@ python3.12 -m venv "${VENV_DIR}"
 source "${VENV_DIR}/bin/activate"
 
 echo "[setup.sh] Python target: 3.12.13"
-echo "[setup.sh] Installing pinned torch build: 2.11.0+cu128"
-uv pip install --index-url https://download.pytorch.org/whl/cu128 torch==2.11.0
-
-echo "[setup.sh] Installing dependencies using uv..."
-uv pip install -r "${ROOT_DIR}/requirements.txt"
+echo "[setup.sh] Installing dependencies using uv from cu128 index..."
+uv pip install --index-url https://download.pytorch.org/whl/cu128 -r "${ROOT_DIR}/requirements.txt"
 
 echo "[setup.sh] Expected CUDA runtime: 12.8"
 echo "[setup.sh] Expected vLLM version: 0.19.0"
