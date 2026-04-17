@@ -6,12 +6,23 @@ VENV_DIR="${VENV_DIR:-/tmp/contestant_env}"
 SERVER_LOG="${ROOT_DIR}/server.log"
 CLIENT_LOG="${ROOT_DIR}/client.log"
 
+# 1. 严格遵守规范：激活虚拟环境 
 if [[ -d "${VENV_DIR}" ]]; then
   source "${VENV_DIR}/bin/activate"
 fi
 
 export PYTHONUNBUFFERED=1
+
+# 2. 接收平台注入的环境变量 (并提供本地调试的默认值) [cite: 172, 173, 174]
 export CONTESTANT_PORT="${CONTESTANT_PORT:-9000}"
+export PLATFORM_URL="${PLATFORM_URL:-http://10.0.0.1:8003}"
+export MODEL_PATH="${MODEL_PATH:-/mnt/model/Qwen3-32B}"
+export CONFIG_PATH="${CONFIG_PATH:-/mnt/config/contest.json}"
+
+# 接收队名和 Token (依据 Q91) 
+export TEAM_NAME="${TEAM_NAME:-AI_Vanguard}"
+export TEAM_TOKEN="${TEAM_TOKEN:-YOUR_SECRET_TOKEN}"
+
 export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
 
 # ==========================================
@@ -36,8 +47,7 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # ==========================================
-# 启动 Server
-# 强烈建议你的 server.py 能接收这些参数，或者在 server.py 内部将其写死
+# 启动 Server (使用传入的 MODEL_PATH 和 PORT)
 # ==========================================
 python3.12 "${ROOT_DIR}/PythonProject/server.py" \
     --model-path "${MODEL_PATH}" \
@@ -48,7 +58,7 @@ python3.12 "${ROOT_DIR}/PythonProject/server.py" \
 SERVER_PID=$!
 
 # ==========================================
-# Python 探活机制 (你的原始代码，保持不变，非常棒)
+# Python 探活机制 (60s 内启动要求) 
 # ==========================================
 python3.12 - "${CONTESTANT_PORT}" <<'PY'
 import sys
@@ -57,8 +67,6 @@ import urllib.error
 import urllib.request
 
 port = int(sys.argv[1])
-# 注意：确保你 server.py 确实暴露了 /healthz 路由。
-# vLLM 默认的健康检查路由是 /health
 url = f"http://127.0.0.1:{port}/health"  
 deadline = time.time() + 55.0
 last_error = None
@@ -77,11 +85,13 @@ sys.exit(1)
 PY
 
 # ==========================================
-# 启动 Client
+# 启动 Client (将所有环境变量透传给客户端)
 # ==========================================
 python3.12 "${ROOT_DIR}/PythonProject/client.py" \
-    --platform-url "${PLATFORM_URL:-http://10.0.0.1:8003}" \
+    --platform-url "${PLATFORM_URL}" \
     --contestant-port "${CONTESTANT_PORT}" \
+    --token "${TEAM_TOKEN}" \
+    --team-name "${TEAM_NAME}" \
     >"${CLIENT_LOG}" 2>&1 &
 CLIENT_PID=$!
 
