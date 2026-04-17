@@ -1,6 +1,5 @@
 # 核心推理引擎
 torch==2.11.0+cu128
-vllm==0.19.0
 transformers>=4.40.0
 accelerate>=0.29.0
 safetensors>=0.4.3
