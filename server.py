@@ -80,9 +80,16 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health_check():
+    return {"status": "healthy"}
+
+
+@app.get("/ready")
+async def ready_check():
     if engine_init_error is not None:
         raise HTTPException(status_code=503, detail=engine_init_error)
-    return {"status": "healthy"}
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Engine is still loading, please wait.")
+    return {"status": "ready"}
 
 
 @app.post("/v1/completions")

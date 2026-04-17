@@ -116,9 +116,30 @@ class ContestPlatformClient:
 # ==========================================
 class TaskTranslator:
     def __init__(self, engine_url: str, session: aiohttp.ClientSession, token: str):
-        self.engine_url = f"{engine_url.rstrip('/')}/v1/completions"
+        self.engine_base_url = engine_url.rstrip("/")
+        self.engine_url = f"{self.engine_base_url}/v1/completions"
         self.session = session
         self.token = token
+
+    async def wait_until_ready(self, timeout_sec: float = 900.0) -> bool:
+        ready_url = f"{self.engine_base_url}/ready"
+        deadline = time.monotonic() + timeout_sec
+        last_detail = None
+
+        logger.info(f"Waiting for inference engine readiness: {ready_url}")
+        while time.monotonic() < deadline:
+            try:
+                async with self.session.get(ready_url) as resp:
+                    if resp.status == 200:
+                        logger.info("Inference engine is ready.")
+                        return True
+                    last_detail = await resp.text()
+            except Exception as e:
+                last_detail = str(e)
+            await asyncio.sleep(1.0)
+
+        logger.error(f"Inference engine was not ready in time. Last detail: {last_detail}")
+        return False
 
     async def process_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         messages = task_data.get("messages", [])
@@ -324,7 +345,11 @@ async def main():
             logger.error("❌ Final registration failed. Exiting.")
             sys.exit(1)
 
-        logger.info("✅ System registered and armed. Starting Engine...")
+        if not await translator.wait_until_ready():
+            logger.error("Inference engine never became ready. Exiting.")
+            sys.exit(1)
+
+        logger.info("✅ System registered and engine ready. Starting dispatcher...")
         await dispatcher.run_loop(stop_event)
 
     finally:
