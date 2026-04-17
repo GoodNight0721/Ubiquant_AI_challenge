@@ -26,6 +26,7 @@ logger = logging.getLogger("VLLM-Server")
 engine: AsyncLLMEngine | None = None
 parsed_args: argparse.Namespace | None = None
 engine_init_error: str | None = None
+server_instance_id = os.getenv("SERVER_INSTANCE_ID", "unknown")
 
 
 class CompletionRequest(BaseModel):
@@ -45,8 +46,9 @@ async def initialize_engine(args: argparse.Namespace):
     global engine, engine_init_error
     try:
         logger.info(
-            "Background engine initialization started. backend=%s tp=%s pp=%s gpu_memory_utilization=%s chunked_prefill=%s",
-            os.getenv("VLLM_ATTENTION_BACKEND", "<unset>"),
+            "Background engine initialization started. instance_id=%s backend=%s tp=%s pp=%s gpu_memory_utilization=%s chunked_prefill=%s",
+            server_instance_id,
+            args.attention_backend,
             args.tensor_parallel_size,
             1,
             args.gpu_memory_utilization,
@@ -57,6 +59,7 @@ async def initialize_engine(args: argparse.Namespace):
             model=args.model_path,
             tensor_parallel_size=args.tensor_parallel_size,
             pipeline_parallel_size=1,
+            attention_backend=args.attention_backend,
             gpu_memory_utilization=args.gpu_memory_utilization,
             enable_chunked_prefill=args.enable_chunked_prefill,
             enforce_eager=True,
@@ -89,7 +92,7 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy"}
+    return {"status": "healthy", "instance_id": server_instance_id}
 
 
 @app.get("/ready")
@@ -98,7 +101,7 @@ async def ready_check():
         raise HTTPException(status_code=503, detail=engine_init_error)
     if engine is None:
         raise HTTPException(status_code=503, detail="engine not ready")
-    return {"status": "ready"}
+    return {"status": "ready", "instance_id": server_instance_id}
 
 
 @app.post("/v1/completions")
@@ -235,6 +238,11 @@ def main():
     parser.add_argument("--model-path", type=str, required=True)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--tensor-parallel-size", type=int, default=4)
+    parser.add_argument(
+        "--attention-backend",
+        type=str,
+        default=os.getenv("ATTENTION_BACKEND", os.getenv("VLLM_ATTENTION_BACKEND", "TRITON_ATTN")),
+    )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.6)
     parser.add_argument("--enable-chunked-prefill", action="store_true")
 

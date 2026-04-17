@@ -120,6 +120,7 @@ class TaskTranslator:
         self.engine_url = f"{self.engine_base_url}/v1/completions"
         self.session = session
         self.token = token
+        self.expected_instance_id = os.getenv("SERVER_INSTANCE_ID")
 
     async def wait_until_ready(self, timeout_sec: float = 900.0) -> bool:
         ready_url = f"{self.engine_base_url}/ready"
@@ -131,9 +132,20 @@ class TaskTranslator:
             try:
                 async with self.session.get(ready_url) as resp:
                     if resp.status == 200:
-                        logger.info("Inference engine is ready.")
-                        return True
-                    last_detail = await resp.text()
+                        payload = await resp.json()
+                        actual_instance_id = payload.get("instance_id")
+                        if (
+                            self.expected_instance_id is None
+                            or actual_instance_id == self.expected_instance_id
+                        ):
+                            logger.info("Inference engine is ready.")
+                            return True
+                        last_detail = (
+                            f"ready came from another instance: "
+                            f"{actual_instance_id!r} != {self.expected_instance_id!r}"
+                        )
+                    else:
+                        last_detail = await resp.text()
             except Exception as e:
                 last_detail = str(e)
             await asyncio.sleep(1.0)

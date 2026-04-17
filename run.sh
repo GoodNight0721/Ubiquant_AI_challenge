@@ -26,7 +26,12 @@ export TEAM_NAME="${TEAM_NAME:-啊对对对队}"
 export TEAM_TOKEN="${TEAM_TOKEN:-763d6c21948d1fc1acdea211978e826d}"
 
 export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
-export VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-TRITON_ATTN}"
+ATTENTION_BACKEND="${ATTENTION_BACKEND:-${VLLM_ATTENTION_BACKEND:-TRITON_ATTN}}"
+export SERVER_INSTANCE_ID="${SERVER_INSTANCE_ID:-$(python3.12 - <<'PY'
+import uuid
+print(uuid.uuid4().hex)
+PY
+)}"
 
 # ==========================================
 # 架构师注入：AI 硬件底层保命环境变量
@@ -35,7 +40,8 @@ export NCCL_IGNORE_DISABLED_P2P=1
 export NCCL_P2P_DISABLE=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn 
 
-echo "[run.sh] VLLM_ATTENTION_BACKEND=${VLLM_ATTENTION_BACKEND}"
+echo "[run.sh] ATTENTION_BACKEND=${ATTENTION_BACKEND}"
+echo "[run.sh] SERVER_INSTANCE_ID=${SERVER_INSTANCE_ID}"
 python3.12 - <<'PY'
 import platform
 
@@ -81,6 +87,7 @@ python3.12 "${ROOT_DIR}/server.py" \
     --model-path "${MODEL_PATH}" \
     --port "${CONTESTANT_PORT}" \
     --tensor-parallel-size 4 \
+    --attention-backend "${ATTENTION_BACKEND}" \
     --enable-chunked-prefill \
     >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
@@ -88,13 +95,15 @@ SERVER_PID=$!
 # ==========================================
 # Python 探活机制 (60s 内启动要求 [cite: 171]) 
 # ==========================================
-python3.12 - "${CONTESTANT_PORT}" <<'PY'
+python3.12 - "${CONTESTANT_PORT}" "${SERVER_INSTANCE_ID}" <<'PY'
+import json
 import sys
 import time
 import urllib.error
 import urllib.request
 
 port = int(sys.argv[1])
+expected_instance_id = sys.argv[2]
 url = f"http://127.0.0.1:{port}/health"  
 deadline = time.time() + 55.0
 last_error = None
@@ -103,10 +112,16 @@ while time.time() < deadline:
     try:
         with urllib.request.urlopen(url, timeout=2.0) as resp:
             if resp.status == 200:
-                sys.exit(0)
+                payload = json.loads(resp.read().decode("utf-8"))
+                if payload.get("instance_id") == expected_instance_id:
+                    sys.exit(0)
+                last_error = (
+                    f"health came from another instance: "
+                    f"{payload.get('instance_id')!r} != {expected_instance_id!r}"
+                )
     except Exception as exc:
         last_error = exc
-        time.sleep(0.5)
+    time.sleep(0.5)
 
 print(f"server did not become healthy in time: {last_error}", file=sys.stderr)
 sys.exit(1)
