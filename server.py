@@ -1,13 +1,12 @@
 import argparse
 import asyncio
 import logging
-import sys
 import uuid
 from contextlib import asynccontextmanager
 from typing import List, Optional
 
 import uvicorn
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -15,22 +14,19 @@ from vllm.engine.arg_utils import AsyncEngineArgs
 from vllm.engine.async_llm_engine import AsyncLLMEngine
 from vllm.sampling_params import SamplingParams
 
-# ==========================================
-# 1. 全局配置与日志初始化
-# ==========================================
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s | %(message)s",
-    datefmt="%H:%M:%S"
+    datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("VLLM-Server")
 
 engine: AsyncLLMEngine | None = None
 parsed_args: argparse.Namespace | None = None
+engine_init_error: str | None = None
 
-# ==========================================
-# 2. Pydantic 请求模型 (严格对齐 OpenAI)
-# ==========================================
+
 class CompletionRequest(BaseModel):
     model: str = "Qwen3-32B"
     prompt: str
@@ -43,13 +39,11 @@ class CompletionRequest(BaseModel):
     echo: bool = False
     n: int = 1
 
-# ==========================================
-# 3. 异步引擎加载逻辑 (防 60s 强杀 & 硬件压榨)
-# ==========================================
+
 async def initialize_engine(args: argparse.Namespace):
-    global engine
+    global engine, engine_init_error
     try:
-        logger.info(f"⏳ Background Engine Initialization Started...")
+        logger.info("Background Engine Initialization Started...")
 
         engine_args = AsyncEngineArgs(
             model=args.model_path,
@@ -58,46 +52,45 @@ async def initialize_engine(args: argparse.Namespace):
             gpu_memory_utilization=0.92,
             enable_chunked_prefill=args.enable_chunked_prefill,
             enforce_eager=True,
-            disable_log_requests=True,
             trust_remote_code=True,
             max_model_len=4096,
             max_num_seqs=32,
-            max_num_batched_tokens=4096
+            max_num_batched_tokens=4096,
         )
 
         engine = AsyncLLMEngine.from_engine_args(engine_args)
-        logger.info("🔥 vLLM Engine is now FULLY LOADED and READY.")
+        logger.info("vLLM Engine is now FULLY LOADED and READY.")
 
-    except Exception as e:
-        logger.error(f"💥 Failed to initialize vLLM engine: {e}", exc_info=True)
-        sys.exit(1)
+    except Exception as exc:
+        engine_init_error = str(exc)
+        logger.error("Failed to initialize vLLM engine: %s", exc, exc_info=True)
+        return
 
-# ==========================================
-# 4. FastAPI 生命周期与探活路由
-# ==========================================
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if parsed_args:
         asyncio.create_task(initialize_engine(parsed_args))
     yield
-    logger.info("🛑 Shutting down server...")
+    logger.info("Shutting down server...")
+
 
 app = FastAPI(lifespan=lifespan)
 
+
 @app.get("/health")
 async def health_check():
-    """生存优先：平台 run.sh 的探活接口"""
+    if engine_init_error is not None:
+        raise HTTPException(status_code=503, detail=engine_init_error)
     return {"status": "healthy"}
 
-# ==========================================
-# 5. 标准 OpenAI 推理接口实现
-# ==========================================
+
 @app.post("/v1/completions")
 async def create_completion(request: CompletionRequest, raw_request: Request):
     if engine is None:
         return JSONResponse(
             status_code=503,
-            content={"error": "Engine is still loading, please wait."}
+            content={"error": engine_init_error or "Engine is still loading, please wait."},
         )
 
     request_id = f"cmpl-{uuid.uuid4().hex}"
@@ -113,10 +106,10 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
             stop=request.stop,
             max_tokens=request.max_tokens,
             logprobs=request.logprobs,
-            prompt_logprobs=prompt_logprobs
+            prompt_logprobs=prompt_logprobs,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     try:
         results_generator = engine.generate(request.prompt, sampling_params, request_id)
@@ -124,7 +117,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
 
         async for request_output in results_generator:
             if await raw_request.is_disconnected():
-                logger.warning(f"⚠️ Client disconnected. Aborting request: {request_id}")
+                logger.warning("Client disconnected. Aborting request: %s", request_id)
                 await engine.abort(request_id)
                 return JSONResponse(status_code=499, content={"error": "Client Closed Request"})
             final_output = request_output
@@ -138,7 +131,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                 "text": output.text,
                 "index": output.index,
                 "finish_reason": output.finish_reason,
-                "logprobs": None
+                "logprobs": None,
             }
 
             if request.logprobs is not None:
@@ -148,7 +141,10 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
 
                 if request.echo and final_output.prompt_logprobs is not None:
                     current_offset = 0
-                    for prompt_token_id, logprob_dict in zip(final_output.prompt_token_ids, final_output.prompt_logprobs):
+                    for prompt_token_id, logprob_dict in zip(
+                        final_output.prompt_token_ids,
+                        final_output.prompt_logprobs,
+                    ):
                         if logprob_dict is None:
                             token_logprobs_list.append(None)
                             text_offset_list.append(current_offset)
@@ -182,7 +178,7 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                 choice_data["logprobs"] = {
                     "tokens": tokens_list,
                     "token_logprobs": token_logprobs_list,
-                    "text_offset": text_offset_list
+                    "text_offset": text_offset_list,
                 }
 
             choices.append(choice_data)
@@ -191,25 +187,23 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
             "id": request_id,
             "object": "text_completion",
             "model": request.model,
-            "choices": choices
+            "choices": choices,
         }
 
         if request.echo:
-            for c in response_data["choices"]:
-                c["text"] = request.prompt + c["text"]
+            for choice in response_data["choices"]:
+                choice["text"] = request.prompt + choice["text"]
 
         return response_data
 
-    except Exception as e:
-        logger.error(f"💥 Inference error for request {request_id}: {e}", exc_info=True)
+    except Exception as exc:
+        logger.error("Inference error for request %s: %s", request_id, exc, exc_info=True)
         return JSONResponse(
             status_code=500,
-            content={"error": "Internal Engine Error", "details": str(e)}
+            content={"error": "Internal Engine Error", "details": str(exc)},
         )
 
-# ==========================================
-# 6. CLI 解析入口
-# ==========================================
+
 def main():
     global parsed_args
     parser = argparse.ArgumentParser()
@@ -219,9 +213,10 @@ def main():
     parser.add_argument("--enable-chunked-prefill", action="store_true")
 
     parsed_args = parser.parse_args()
-    logger.info(f"🚀 Booting Server on port {parsed_args.port}...")
+    logger.info("Booting Server on port %s...", parsed_args.port)
 
     uvicorn.run(app, host="127.0.0.1", port=parsed_args.port, log_level="warning")
+
 
 if __name__ == "__main__":
     main()
