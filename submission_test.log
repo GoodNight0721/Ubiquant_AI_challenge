@@ -1,0 +1,13 @@
+[run.sh] Python=Python 3.12.13
+[run.sh] ATTENTION_BACKEND=TRITON_ATTN
+[run.sh] TENSOR_PARALLEL_SIZE=4
+[run.sh] GPU_MEMORY_UTILIZATION=0.55
+[run.sh] CLIENT_MAX_INFLIGHT=2
+[run.sh] torch=2.10.0+cu128
+[run.sh] torch_cuda=12.8
+[run.sh] vllm=0.19.0
+[run.sh] platform=Linux-6.8.0-101-generic-x86_64-with-glibc2.35
+[run.sh] Killing stale GPU worker 3905401 (VLLM::Worker_TP0)
+[run.sh] Killing stale GPU worker 3905402 (VLLM::Worker_TP1)
+[run.sh] Killing stale GPU worker 3905403 (VLLM::Worker_TP2)
+[run.sh] Killing stale GPU worker 3905404 (VLLM::Worker_TP3)

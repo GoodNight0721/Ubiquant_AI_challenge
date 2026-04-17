@@ -2,21 +2,22 @@
 # -*- coding: utf-8 -*-
 
 """
-Adjusted local mock platform for your CURRENT setup:
+Realistic local mock platform for Ubiquant preliminary round.
 
-- Uses your pre-downloaded sim_benchmark/ directory
-- Keeps the official protocol shape:
+Design goals:
+- Protocol shape aligned with official dev doc:
   /register -> /query -> /ask -> /submit
-- Starts with GENERATE_UNTIL-ONLY mode by default, which matches your current
-  inference server capabilities (/v1/completions works; loglikelihood APIs not yet added)
-- Supports:
-  task release over time, pre-ask TTL, ask-time SLA start, first-submit-only,
-  SLA timeout => 0 score, absolute timeout => negative score
+- Initial timing / TTL / inflight / query limit aligned with FAQ
+- Reads task pool WITH model_reference_* fields and scores locally
+- Supports all three request types:
+  generate_until / loglikelihood / loglikelihood_rolling
+- Preliminary mode: no competition; ask succeeds if task still open and SLA matches
 """
+
+from __future__ import annotations
 
 import json
 import os
-import random
 import threading
 import time
 from collections import defaultdict, deque
@@ -27,6 +28,9 @@ from typing import Any, Dict, List, Optional, Set
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from evaluator import evaluate_task
+
+
 # =========================================================
 # Paths / env
 # =========================================================
@@ -34,14 +38,15 @@ BASE_DIR = Path(__file__).resolve().parent
 SIM_DIR = BASE_DIR / "sim_benchmark"
 
 STREAM_PATH = Path(os.environ.get("STREAM_PATH", SIM_DIR / "sim_stream.jsonl"))
-POOL_PATH = Path(os.environ.get("POOL_PATH", SIM_DIR / "sim_task_pool.json"))
+POOL_PATH = Path(os.environ.get("POOL_PATH", SIM_DIR / "sim_task_pool_with_ref.json"))
 
 MOCK_PORT = int(os.environ.get("MOCK_PORT", "8003"))
 MOCK_SEED = int(os.environ.get("MOCK_SEED", "42"))
 
-# Default to generate_until only for NOW.
-# Later you can switch to "all" or "generate_until,loglikelihood"
-ALLOWED_TYPES_ENV = os.environ.get("ALLOWED_TYPES", "generate_until")
+ALLOWED_TYPES_ENV = os.environ.get(
+    "ALLOWED_TYPES",
+    "generate_until,loglikelihood,loglikelihood_rolling",
+)
 ALLOWED_TYPES: Set[str] = {x.strip() for x in ALLOWED_TYPES_ENV.split(",") if x.strip()}
 
 TASK_TTL_BEFORE_ASK_S = int(os.environ.get("TASK_TTL_BEFORE_ASK_S", "300"))
@@ -49,14 +54,15 @@ QUERY_RATE_LIMIT_PER_S = int(os.environ.get("QUERY_RATE_LIMIT_PER_S", "32"))
 ASK_RATE_LIMIT_PER_S = int(os.environ.get("ASK_RATE_LIMIT_PER_S", "32"))
 MAX_INFLIGHT_PER_USER = int(os.environ.get("MAX_INFLIGHT_PER_USER", "64"))
 
-RELEASE_BATCH_SIZE = int(os.environ.get("RELEASE_BATCH_SIZE", "2"))
-RELEASE_INTERVAL_S = float(os.environ.get("RELEASE_INTERVAL_S", "2.0"))
+RELEASE_BATCH_SIZE = int(os.environ.get("RELEASE_BATCH_SIZE", "8"))
+RELEASE_INTERVAL_S = float(os.environ.get("RELEASE_INTERVAL_S", "1.0"))
 
-# If set (>0), stop releasing new tasks after this many seconds
+# If > 0, stop releasing new tasks after this many seconds.
 CONTEST_DURATION_S = float(os.environ.get("CONTEST_DURATION_S", "0"))
 
+
 # =========================================================
-# Official-like SLA map from dev doc
+# Official-like SLA map
 # =========================================================
 SLA_TTFT = {
     "Bronze": 10.0,
@@ -68,6 +74,7 @@ SLA_TTFT = {
     "Glorious": 0.8,
     "Supreme": 0.5,
 }
+
 
 # =========================================================
 # Pydantic models
@@ -114,18 +121,6 @@ def now() -> float:
     return time.time()
 
 
-def normalize_text(s: Optional[str]) -> str:
-    if s is None:
-        return ""
-    return " ".join(str(s).strip().lower().split())
-
-
-def extract_last_number(text: str) -> Optional[str]:
-    import re
-    nums = re.findall(r"-?\d+(?:\.\d+)?", text.replace(",", ""))
-    return nums[-1] if nums else None
-
-
 class SimpleRateLimiter:
     def __init__(self):
         self.buckets = {}
@@ -150,17 +145,16 @@ rate_limiter = SimpleRateLimiter()
 # Core platform
 # =========================================================
 class RealisticMockPlatform:
-    def __init__(self, stream_rows: List[Dict[str, Any]], task_pool: Dict[str, Dict[str, Any]], seed: int = 42):
-        self.rng = random.Random(seed)
+    def __init__(self, stream_rows: List[Dict[str, Any]], task_pool: Dict[str, Dict[str, Any]]):
         self.start_time = now()
 
         self.task_pool: Dict[int, Dict[str, Any]] = {}
         self.all_stream: List[Dict[str, Any]] = []
 
-        # Filter to task types your current inference server can actually handle.
         for ov in stream_rows:
             task_id = int(ov["task_id"])
             req_type = ov.get("eval_request_type", "")
+
             if req_type not in ALLOWED_TYPES:
                 continue
 
@@ -168,11 +162,21 @@ class RealisticMockPlatform:
             if not full_task:
                 continue
 
-            # Safety: only keep single-type tasks matching overview type
             msgs = full_task.get("messages", [])
             if not msgs:
                 continue
+
+            # Real environment guarantee: all messages in one task share the same type.
             if any(m.get("eval_request_type") != req_type for m in msgs):
+                continue
+
+            # Require references to exist for local realistic scoring.
+            local_eval = full_task.get("_local_eval", {})
+            if req_type == "generate_until" and "model_reference_answer" not in local_eval:
+                continue
+            if req_type == "loglikelihood" and "model_reference_argmax_index" not in local_eval:
+                continue
+            if req_type == "loglikelihood_rolling" and "model_reference_rolling_logprob" not in local_eval:
                 continue
 
             self.task_pool[task_id] = full_task
@@ -181,9 +185,9 @@ class RealisticMockPlatform:
         self.pending_release = deque(self.all_stream)
         self.open_tasks: Dict[int, Dict[str, Any]] = {}
 
+        self.user_names: Dict[str, str] = {}
         self.queried_by_user = defaultdict(set)
         self.inflight_by_user = defaultdict(set)
-        self.user_names: Dict[str, str] = {}
 
         self.task_generated_at: Dict[int, float] = {}
         self.task_asked_at: Dict[int, float] = {}
@@ -271,7 +275,7 @@ class RealisticMockPlatform:
             if selected_task_id is None:
                 raise HTTPException(404, "No suitable task")
 
-            queried.add(selected_task_id)
+            self.queried_by_user[token].add(selected_task_id)
             return deepcopy(self.open_tasks[selected_task_id])
 
     def ask(self, token: str, task_id: int, sla: str) -> Dict[str, Any]:
@@ -286,6 +290,7 @@ class RealisticMockPlatform:
             if len(self.inflight_by_user[token]) >= MAX_INFLIGHT_PER_USER:
                 raise HTTPException(400, "too_many_inflight")
 
+            # Preliminary round: no competition. If still open, it is yours.
             if task_id not in self.open_tasks:
                 return {"status": "closed"}
 
@@ -307,6 +312,7 @@ class RealisticMockPlatform:
             overview = msg["overview"]
             task_id = int(overview["task_id"])
 
+            # First submit only.
             if task_id in self.task_first_submit_kept:
                 return {"status": "ok", "duplicate": True}
 
@@ -325,7 +331,9 @@ class RealisticMockPlatform:
 
             target_sla = overview["target_sla"]
             sla_limit_s = SLA_TTFT.get(target_sla, 600.0)
-            abs_timeout_s = float(overview.get("eval_timeout_s", 600))
+
+            raw_timeout = overview.get("eval_timeout_s", 600)
+            abs_timeout_s = 600.0 if raw_timeout is None else float(raw_timeout)
 
             latency_s = submit_t - ask_t
             within_sla = latency_s <= sla_limit_s
@@ -333,7 +341,7 @@ class RealisticMockPlatform:
 
             req_type = overview["eval_request_type"]
             reference = self.task_pool[task_id].get("_local_eval", {})
-            correctness = self._score_correctness(req_type, msg.get("messages", []), reference)
+            correctness = evaluate_task(req_type, msg.get("messages", []), reference)
             reward = float(overview["target_reward"])
 
             if self._contest_time_over():
@@ -362,54 +370,6 @@ class RealisticMockPlatform:
                 "score_delta": score_delta,
                 "judge_status": status,
             }
-
-    def _score_correctness(self, req_type: str, messages: List[Dict[str, Any]], reference: Dict[str, Any]) -> float:
-        # For NOW, your current practical focus is generate_until.
-        if req_type == "generate_until":
-            ref_answer = normalize_text(reference.get("reference_answer", ""))
-
-            if not messages:
-                return 0.0
-
-            subscores = []
-            for m in messages:
-                resp = normalize_text(m.get("response", ""))
-
-                if not resp:
-                    subscores.append(0.0)
-                    continue
-
-                ref_num = extract_last_number(ref_answer)
-                pred_num = extract_last_number(resp)
-
-                if ref_num is not None and pred_num is not None:
-                    subscores.append(1.0 if ref_num == pred_num else 0.0)
-                else:
-                    subscores.append(1.0 if resp == ref_answer else 0.0)
-
-            return sum(subscores) / len(subscores)
-
-        elif req_type == "loglikelihood":
-            vals = []
-            for m in messages:
-                try:
-                    vals.append(float(m.get("accuracy", float("-inf"))))
-                except Exception:
-                    vals.append(float("-inf"))
-            if not vals:
-                return 0.0
-            pred_idx = max(range(len(vals)), key=lambda i: vals[i])
-            gt_idx = reference.get("answer_index", None)
-            return 1.0 if gt_idx is not None and pred_idx == gt_idx else 0.0
-
-        elif req_type == "loglikelihood_rolling":
-            try:
-                _ = [float(m.get("accuracy")) for m in messages]
-                return 1.0
-            except Exception:
-                return 0.0
-
-        return 0.0
 
     def leaderboard(self) -> Dict[str, Any]:
         with self.lock:
@@ -454,9 +414,9 @@ if not POOL_PATH.exists():
 STREAM_ROWS = load_jsonl(STREAM_PATH)
 TASK_POOL_RAW = load_json(POOL_PATH)
 
-engine = RealisticMockPlatform(STREAM_ROWS, TASK_POOL_RAW, seed=MOCK_SEED)
+engine = RealisticMockPlatform(STREAM_ROWS, TASK_POOL_RAW)
 
-app = FastAPI(title="Adjusted Ubiquant Mock Platform")
+app = FastAPI(title="Realistic Ubiquant Preliminary Mock Platform")
 
 
 @app.on_event("shutdown")
@@ -468,7 +428,7 @@ def on_shutdown():
 def root():
     return {
         "status": "ok",
-        "title": "Adjusted Ubiquant Mock Platform",
+        "title": "Realistic Ubiquant Preliminary Mock Platform",
         "stream_path": str(STREAM_PATH),
         "pool_path": str(POOL_PATH),
         "allowed_types": sorted(ALLOWED_TYPES),

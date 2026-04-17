@@ -1,389 +1,293 @@
-import asyncio
-import aiohttp
-import logging
-import time
 import argparse
-import signal
-import sys
+import asyncio
+import json
+import logging
+import math
 import os
-from typing import Optional, Dict, Any
+import signal
+from typing import Any, Dict, List, Optional
 
-# ==========================================
-# 1. 全局配置与日志初始化
-# ==========================================
+import aiohttp
+from transformers import AutoTokenizer
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s | %(message)s",
-    datefmt="%H:%M:%S"
+    datefmt="%H:%M:%S",
 )
 logger = logging.getLogger("ContestClient")
 
-# ==========================================
-# 2. 异步通信基座 (Async HTTP Pool)
-# ==========================================
-class ContestPlatformClient:
-    def __init__(self, base_url: str, token: str, max_connections: int = 100):
-        self.base_url = base_url.rstrip("/")
-        self.token = token
-        self.max_connections = max_connections
-        self.session: Optional[aiohttp.ClientSession] = None
+STOP = False
 
-    async def start(self) -> None:
+
+def normalize_text(text: Optional[str]) -> str:
+    return " ".join((text or "").strip().split())
+
+
+class ContestClient:
+    def __init__(self, args: argparse.Namespace):
+        self.platform_url = args.platform_url.rstrip("/")
+        self.inference_url = f"http://127.0.0.1:{args.contestant_port}"
+        self.token = args.token
+        self.team_name = args.team_name
+        self.max_inflight = args.max_inflight
+        self.query_interval = args.query_interval
+        self.request_timeout = aiohttp.ClientTimeout(total=args.http_timeout)
+        self.sem = asyncio.Semaphore(self.max_inflight)
+        self.session: aiohttp.ClientSession | None = None
+        model_path = os.environ.get("MODEL_PATH")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path) if model_path else None
+
+    async def start(self):
+        connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=60)
+        self.session = aiohttp.ClientSession(timeout=self.request_timeout, connector=connector)
+        logger.info("⚡ Async HTTP Pool initialized. [Limit: 100]")
+        await self.register()
+        await self.wait_inference_ready()
+        logger.info("✅ System registered and inference server ready. Starting Dispatcher...")
+        await self.dispatch_loop()
+
+    async def close(self):
         if self.session is not None:
-            return
-        connector = aiohttp.TCPConnector(
-            limit=self.max_connections,
-            keepalive_timeout=60.0,
-            ttl_dns_cache=300,
-            enable_cleanup_closed=True
-        )
-        timeout = aiohttp.ClientTimeout(total=60.0, connect=5.0)
-        self.session = aiohttp.ClientSession(connector=connector, timeout=timeout)
-        logger.info(f"⚡ Async HTTP Pool initialized. [Limit: {self.max_connections}]")
-
-    async def close(self) -> None:
-        if self.session and not self.session.closed:
             await self.session.close()
             logger.info("🛑 Async HTTP Pool safely closed.")
 
-    async def register(self, team_name: str) -> bool:
-        if not self.session:
-            raise RuntimeError("Session not started.")
-        url = f"{self.base_url}/register"
-        payload = {"name": team_name, "token": self.token}
-        try:
-            async with self.session.post(url, json=payload) as resp:
-                if resp.status == 200:
-                    logger.info(f"✅ Successfully registered team: {team_name}")
-                    return True
-                else:
-                    logger.error(f"❌ Registration failed. Status: {resp.status}, Body: {await resp.text()}")
-                    return False
-        except Exception as e:
-            logger.error(f"💥 Network error during registration: {e}")
-            return False
-
-    async def query_task_overview(self, max_retries: int = 3) -> Optional[Dict[str, Any]]:
-        if not self.session:
-            raise RuntimeError("Session not started.")
-        url = f"{self.base_url}/query"
-        payload = {"token": self.token}
-        for attempt in range(1, max_retries + 1):
+    async def register(self):
+        assert self.session is not None
+        payload = {"name": self.team_name, "token": self.token}
+        for _ in range(30):
             try:
-                async with self.session.post(url, json=payload) as resp:
-                    if resp.status == 200:
-                        return await resp.json()
-                    elif resp.status == 404:
-                        return None
-                    elif resp.status >= 500:
-                        if attempt < max_retries:
-                            await asyncio.sleep(0.1 * (2 ** attempt))
-                        continue
-                    else:
-                        return None
-            except Exception as e:
-                if attempt < max_retries:
-                    await asyncio.sleep(0.1 * (2 ** attempt))
-        return None
-
-    async def ask_task(self, task_id: int, sla: str) -> Optional[Dict[str, Any]]:
-        url = f"{self.base_url}/ask"
-        payload = {"token": self.token, "task_id": task_id, "sla": sla}
-        try:
-            async with self.session.post(url, json=payload) as resp:
-                if resp.status == 200:
+                async with self.session.post(f"{self.platform_url}/register", json=payload) as resp:
                     data = await resp.json()
-                    if data.get("status") == "accepted":
-                        return data.get("task")
-                    elif data.get("status") == "rejected":
-                        return None
-                return None
-        except Exception:
-            return None
+                    if resp.status == 200 and data.get("status") == "ok":
+                        logger.info("✅ Successfully registered team: %s", self.team_name)
+                        return
+                    logger.warning("register failed: status=%s body=%s", resp.status, data)
+            except Exception as exc:
+                logger.warning("register exception: %s", exc)
+            await asyncio.sleep(1)
+        raise RuntimeError("register failed")
 
-    async def submit_result(self, payload: Dict[str, Any]) -> bool:
-        url = f"{self.base_url}/submit"
-        try:
-            async with self.session.post(url, json=payload) as resp:
-                return resp.status == 200
-        except Exception as e:
-            logger.error(f"Network error during /submit: {e}")
-            return False
-
-
-# ==========================================
-# 3. 题型翻译官与推理适配层 (Task Translator)
-# ==========================================
-class TaskTranslator:
-    def __init__(self, engine_url: str, session: aiohttp.ClientSession, token: str):
-        self.engine_base_url = engine_url.rstrip("/")
-        self.engine_url = f"{self.engine_base_url}/v1/completions"
-        self.session = session
-        self.token = token
-        self.expected_instance_id = os.getenv("SERVER_INSTANCE_ID")
-
-    async def wait_until_ready(self, timeout_sec: float = 900.0) -> bool:
-        ready_url = f"{self.engine_base_url}/ready"
-        deadline = time.monotonic() + timeout_sec
-        last_detail = None
-
-        logger.info(f"Waiting for inference engine readiness: {ready_url}")
-        while time.monotonic() < deadline:
+    async def wait_inference_ready(self):
+        assert self.session is not None
+        url = f"{self.inference_url}/v1/models"
+        logger.info("Waiting for inference engine readiness: %s", url)
+        while not STOP:
             try:
-                async with self.session.get(ready_url) as resp:
+                async with self.session.get(url) as resp:
                     if resp.status == 200:
-                        payload = await resp.json()
-                        actual_instance_id = payload.get("instance_id")
-                        if (
-                            self.expected_instance_id is None
-                            or actual_instance_id == self.expected_instance_id
-                        ):
-                            logger.info("Inference engine is ready.")
-                            return True
-                        last_detail = (
-                            f"ready came from another instance: "
-                            f"{actual_instance_id!r} != {self.expected_instance_id!r}"
-                        )
-                    else:
-                        last_detail = await resp.text()
-            except Exception as e:
-                last_detail = str(e)
-            await asyncio.sleep(1.0)
+                        return
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        raise RuntimeError("stopped while waiting inference ready")
 
-        logger.error(f"Inference engine was not ready in time. Last detail: {last_detail}")
-        return False
+    async def query_task(self) -> Optional[Dict[str, Any]]:
+        assert self.session is not None
+        async with self.session.post(f"{self.platform_url}/query", json={"token": self.token}) as resp:
+            if resp.status == 404:
+                return None
+            resp.raise_for_status()
+            return await resp.json()
 
-    async def process_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
-        messages = task_data.get("messages", [])
-        tasks = [self._process_message(msg) for msg in messages]
-        processed_messages = await asyncio.gather(*tasks)
-        task_data["messages"] = processed_messages
-        return {
-            "user": {"token": self.token},
-            "msg": task_data
-        }
-
-    async def _process_message(self, msg: Dict[str, Any]) -> Dict[str, Any]:
-        req_type = msg.get("eval_request_type")
-        try:
-            if req_type == "generate_until":
-                return await self._process_generate_until(msg)
-            elif req_type == "loglikelihood":
-                return await self._process_loglikelihood(msg, is_rolling=False)
-            elif req_type == "loglikelihood_rolling":
-                return await self._process_loglikelihood(msg, is_rolling=True)
-            else:
-                msg["response"], msg["accuracy"] = "", 0.0
-                return msg
-        except Exception as e:
-            logger.error(f"Failed to process message ID {msg.get('ID', 'Unknown')}: {e}")
-            msg["response"], msg["accuracy"] = "", 0.0
-            return msg
-
-    async def _process_generate_until(self, msg: Dict[str, Any]) -> Dict[str, Any]:
-        gen_kwargs = msg.get("eval_gen_kwargs") or {}
+    async def ask_task(self, overview: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        assert self.session is not None
         payload = {
-            "model": "Qwen3-32B",
-            "prompt": msg["prompt"],
-            "temperature": gen_kwargs.get("temperature", 0.0),
-            "top_p": gen_kwargs.get("top_p", 1.0),
-            "top_k": gen_kwargs.get("top_k", -1),
-            "stop": gen_kwargs.get("until", []),
-            "max_tokens": gen_kwargs.get("max_gen_toks", 256),
-            "n": 1
+            "token": self.token,
+            "task_id": overview["task_id"],
+            "sla": overview["target_sla"],
         }
-        async with self.session.post(self.engine_url, json=payload) as resp:
+        async with self.session.post(f"{self.platform_url}/ask", json=payload) as resp:
             resp.raise_for_status()
             data = await resp.json()
-            msg["response"] = data["choices"][0]["text"]
-            msg["accuracy"] = None
-        return msg
+            if data.get("status") != "accepted":
+                return None
+            return data["task"]
 
-    async def _process_loglikelihood(self, msg: Dict[str, Any], is_rolling: bool = False) -> Dict[str, Any]:
-        prompt = msg["prompt"]
-        continuation = msg.get("eval_continuation", "")
-        full_prompt = prompt + continuation if not is_rolling else prompt
-
+    async def submit_task(self, task: Dict[str, Any]) -> None:
+        assert self.session is not None
         payload = {
-            "model": "Qwen3-32B",
-            "prompt": full_prompt,
-            "max_tokens": 1,
-            "temperature": 0.0,
-            "logprobs": 1,
-            "echo": True,
-            "n": 1
+            "user": {"name": self.team_name, "token": self.token},
+            "msg": task,
         }
-        async with self.session.post(self.engine_url, json=payload) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
-            logprobs_data = data["choices"][0]["logprobs"]
-            token_lprobs = logprobs_data.get("token_logprobs", [])
-            offsets = logprobs_data.get("text_offset", [])
+        async with self.session.post(f"{self.platform_url}/submit", json=payload) as resp:
+            text = await resp.text()
+            if resp.status != 200:
+                raise RuntimeError(f"submit failed: {resp.status} {text}")
 
-            total_logprob = 0.0
-            if is_rolling:
-                relevant_lprobs = token_lprobs[:-1]
-            else:
-                prompt_len = len(prompt)
-                start_index = next((i for i, offset in enumerate(offsets) if offset >= prompt_len), -1)
-                relevant_lprobs = token_lprobs[start_index:-1] if start_index != -1 else []
-
-            for lp in relevant_lprobs:
-                if lp is not None:
-                    total_logprob += lp
-
-            msg["accuracy"] = total_logprob
-            msg["response"] = None
-        return msg
-
-
-# ==========================================
-# 4. 调度器与 SLA 策略层 (TaskDispatcher)
-# ==========================================
-class TaskDispatcher:
-    def __init__(self, client, translator):
-        self.client = client
-        self.translator = translator
-        self.current_inflight_load = 0
-        self.MAX_INFLIGHT_LIMIT = 62
-        self.QUERY_INTERVAL_SEC = 0.04
-
-        self.sla_thresholds = {
-            "Supreme": 5, "Glorious": 10, "Stellar": 15, "Diamond": 25,
-            "Platinum": 35, "Gold": 45, "Silver": 55, "Bronze": self.MAX_INFLIGHT_LIMIT
-        }
-
-    def should_accept(self, task_overview: Dict[str, Any]) -> bool:
-        if self.current_inflight_load >= self.MAX_INFLIGHT_LIMIT:
-            return False
-        target_sla = task_overview.get("target_sla", "Bronze")
-        return self.current_inflight_load < self.sla_thresholds.get(target_sla, 5)
-
-    async def run_loop(self, stop_event: asyncio.Event):
-        logger.info("🔥 Task Dispatcher entering high-frequency loop.")
-        while not stop_event.is_set():
-            cycle_start = time.monotonic()
+    async def dispatch_loop(self):
+        logger.info("🔥 Task Dispatcher entering loop. max_inflight=%s", self.max_inflight)
+        background: set[asyncio.Task] = set()
+        while not STOP:
+            await self.sem.acquire()
             try:
-                overview = await self.client.query_task_overview()
-                if overview and self.should_accept(overview):
-                    task_id = overview["task_id"]
-                    sla = overview["target_sla"]
-                    
-                    # 【核心修改 1】：发起网络竞标前，提前预占水位！锁死异步竞态漏洞。
-                    self.current_inflight_load += 1
-                    
-                    task_data = await self.client.ask_task(task_id, sla)
+                overview = await self.query_task()
+                if overview is None:
+                    self.sem.release()
+                    await asyncio.sleep(self.query_interval)
+                    continue
+                task = await self.ask_task(overview)
+                if task is None:
+                    self.sem.release()
+                    await asyncio.sleep(self.query_interval)
+                    continue
+                logger.info("📥 [ACCEPT] Task %s (%s)", overview.get("task_id"), overview.get("target_sla"))
+                t = asyncio.create_task(self.handle_task(task))
+                background.add(t)
+                t.add_done_callback(background.discard)
+            except Exception as exc:
+                logger.error("Dispatcher error: %s", exc)
+                self.sem.release()
+                await asyncio.sleep(0.5)
 
-                    if task_data:
-                        logger.info(f"📥 [ACCEPT] Task {task_id} ({sla}) | Inflight: {self.current_inflight_load}")
-                        asyncio.create_task(self._process_task_wrapper(task_data))
-                    else:
-                        # 【核心修改 2】：竞标失败(或 TTL 过期)，退还预占的水位
-                        self.current_inflight_load -= 1
-                        logger.debug(f"⚠️ [REJECTED/FAILED] Task {task_id} missed. Load restored to {self.current_inflight_load}")
-            except Exception as e:
-                logger.error(f"Error in dispatcher loop: {e}")
+        if background:
+            await asyncio.gather(*background, return_exceptions=True)
 
-            elapsed = time.monotonic() - cycle_start
-            sleep_time = max(0.0, self.QUERY_INTERVAL_SEC - elapsed)
-            await asyncio.sleep(sleep_time)
-
-    async def _process_task_wrapper(self, task_data: Dict[str, Any]):
-        task_id = task_data.get("task_id", "Unknown")
-        submit_payload = None
+    async def handle_task(self, task: Dict[str, Any]):
         try:
-            submit_payload = await self.translator.process_task(task_data)
-            submit_payload["msg"] = self._apply_anti_malicious_fallback(submit_payload["msg"])
-        except Exception as e:
-            logger.error(f"💥 Inference pipeline failed for Task {task_id}: {e}")
-            fallback_task_data = self._apply_anti_malicious_fallback(task_data)
-            submit_payload = {"user": {"token": self.client.token}, "msg": fallback_task_data}
+            for msg in task.get("messages", []):
+                await self.process_message(msg)
+        except Exception as exc:
+            logger.error("Task-level failure for %s: %s", task.get("overview", {}).get("task_id"), exc)
+            for msg in task.get("messages", []):
+                self.fill_failure(msg)
         finally:
             try:
-                if submit_payload:
-                    success = await self.client.submit_result(submit_payload)
-                    if success:
-                        logger.debug(f"📤 [SUBMIT] Task {task_id} success.")
-            finally:
-                self.current_inflight_load -= 1
-                logger.debug(f"🔻 Released Task {task_id} | Inflight: {self.current_inflight_load}")
+                await self.submit_task(task)
+                logger.info("📤 [SUBMIT] Task %s", task.get("overview", {}).get("task_id"))
+            except Exception as exc:
+                logger.error("Submit failed for task %s: %s", task.get("overview", {}).get("task_id"), exc)
+            self.sem.release()
 
-    def _apply_anti_malicious_fallback(self, task_msg: Dict[str, Any]) -> Dict[str, Any]:
-        """防恶意检测保护器：严禁空串，概率填 -100.0"""
-        for msg in task_msg.get("messages", []):
-            req_type = msg.get("eval_request_type")
-            if req_type == "generate_until":
-                if not msg.get("response") or str(msg.get("response")).strip() == "":
-                    msg["response"] = "Fallback: Engine timeout or error."
-            else:
-                if msg.get("accuracy") is None or msg.get("accuracy") == 0.0:
-                    msg["accuracy"] = -100.0
-        return task_msg
+    def fill_failure(self, msg: Dict[str, Any]):
+        rt = msg.get("eval_request_type")
+        if rt == "generate_until":
+            msg["response"] = ""
+            msg["accuracy"] = None
+        else:
+            msg["response"] = None
+            msg["accuracy"] = float(-1e30)
 
-# ==========================================
-# 5. 主入口与退出信号处理
-# ==========================================
-def setup_signal_handlers(stop_event: asyncio.Event):
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, lambda s=sig: _signal_callback(s, stop_event))
+    async def process_message(self, msg: Dict[str, Any]):
+        rt = msg.get("eval_request_type")
+        if rt == "generate_until":
+            msg["response"] = await self.generate(msg["prompt"], msg.get("eval_gen_kwargs") or {})
+            msg["accuracy"] = None
+        elif rt == "loglikelihood":
+            msg["response"] = None
+            msg["accuracy"] = await self.loglikelihood(msg["prompt"], msg.get("eval_continuation", ""))
+        elif rt == "loglikelihood_rolling":
+            msg["response"] = None
+            msg["accuracy"] = await self.rolling_loglikelihood(msg["prompt"])
+        else:
+            raise RuntimeError(f"unknown request type: {rt}")
 
-def _signal_callback(sig, stop_event: asyncio.Event):
-    logger.warning(f"⚠️ Received exit signal {sig.name}...")
-    stop_event.set()
+    async def generate(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
+        assert self.session is not None
+        payload = {
+            "model": os.environ.get("MODEL_NAME", "Qwen3-32B"),
+            "prompt": prompt,
+            "max_tokens": int(gen_kwargs.get("max_gen_toks", 256) or 256),
+            "temperature": float(gen_kwargs.get("temperature", 0.0) or 0.0),
+            "top_p": float(gen_kwargs.get("top_p", 1.0) or 1.0),
+            "top_k": int(gen_kwargs.get("top_k", -1) or -1),
+            "stop": gen_kwargs.get("until") or [],
+        }
+        async with self.session.post(f"{self.inference_url}/v1/completions", json=payload) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"generate failed: {resp.status} {await resp.text()}")
+            data = await resp.json()
+            return data["choices"][0]["text"]
 
-async def main():
-    parser = argparse.ArgumentParser(description="Ubiquant Contest Client")
-    parser.add_argument("--platform-url", default=os.getenv("PLATFORM_URL", "http://10.0.0.1:8003"))
-    parser.add_argument("--token", default=os.getenv("TEAM_TOKEN", "YOUR_SECRET_TOKEN"))
-    parser.add_argument("--team-name", default=os.getenv("TEAM_NAME", "AI_Vanguard"))
-    parser.add_argument("--contestant-port", default=os.getenv("CONTESTANT_PORT", "9000"))
-    args = parser.parse_args()
+    async def echoed_logprobs(self, text: str) -> List[Optional[float]]:
+        assert self.session is not None
+        payload = {
+            "model": os.environ.get("MODEL_NAME", "Qwen3-32B"),
+            "prompt": text,
+            "max_tokens": 0,
+            "logprobs": 1,
+            "echo": True,
+        }
+        async with self.session.post(f"{self.inference_url}/v1/completions", json=payload) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"logprobs failed: {resp.status} {await resp.text()}")
+            data = await resp.json()
+            return data["choices"][0]["logprobs"]["token_logprobs"]
 
-    engine_url = f"http://127.0.0.1:{args.contestant_port}"
+    def encode(self, text: str) -> List[int]:
+        if self.tokenizer is None:
+            raise RuntimeError("tokenizer is not available")
+        return self.tokenizer.encode(text, add_special_tokens=False)
 
-    client = ContestPlatformClient(base_url=args.platform_url, token=args.token)
+    def decode(self, token_ids: List[int]) -> str:
+        if self.tokenizer is None:
+            raise RuntimeError("tokenizer is not available")
+        return self.tokenizer.decode(token_ids)
+
+    async def loglikelihood(self, prompt: str, continuation: str) -> float:
+        prompt_ids = self.encode(prompt)
+        full = prompt + continuation
+        lps = await self.echoed_logprobs(full)
+        cont_lps = lps[len(prompt_ids):]
+        return float(sum(lp for lp in cont_lps if lp is not None))
+
+    async def rolling_loglikelihood(self, text: str, max_len: int = 2048, stride: int = 512) -> float:
+        token_ids = self.encode(text)
+        if not token_ids:
+            return 0.0
+        total = 0.0
+        for i in range(0, len(token_ids), stride):
+            begin = max(i + stride - max_len, 0)
+            end = min(i + stride, len(token_ids))
+            trg_len = end - i
+            window_ids = token_ids[begin:end]
+            window_text = self.decode(window_ids)
+            lps = await self.echoed_logprobs(window_text)
+            tail = lps[-trg_len:]
+            total += sum(lp for lp in tail if lp is not None)
+            if end == len(token_ids):
+                break
+        return float(total)
+
+
+def make_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--platform-url", type=str, required=True)
+    parser.add_argument("--contestant-port", type=int, required=True)
+    parser.add_argument("--token", type=str, required=True)
+    parser.add_argument("--team-name", type=str, required=True)
+    parser.add_argument("--max-inflight", type=int, default=2)
+    parser.add_argument("--query-interval", type=float, default=0.1)
+    parser.add_argument("--http-timeout", type=float, default=60.0)
+    return parser.parse_args()
+
+
+def _signal_handler(signum, _frame):
+    global STOP
+    STOP = True
+    logger.warning("⚠️ Received exit signal %s...", signal.Signals(signum).name)
+
+
+async def main_async():
+    args = make_args()
+    client = ContestClient(args)
     await client.start()
+    await client.close()
 
-    translator = TaskTranslator(engine_url=engine_url, session=client.session, token=args.token)
-    dispatcher = TaskDispatcher(client=client, translator=translator)
 
-    stop_event = asyncio.Event()
-    setup_signal_handlers(stop_event)
-
-    try:
-        registered = False
-        for attempt in range(3):
-            if await client.register(args.team_name):
-                registered = True
-                break
-            logger.warning(f"Registration failed, retrying ({attempt+1}/3)...")
-            await asyncio.sleep(2)
-
-        if not registered:
-            logger.error("❌ Final registration failed. Exiting.")
-            sys.exit(1)
-
-        if not await translator.wait_until_ready():
-            logger.error("Inference engine never became ready. Exiting.")
-            sys.exit(1)
-
-        logger.info("✅ System registered and engine ready. Starting dispatcher...")
-        await dispatcher.run_loop(stop_event)
-
-    finally:
-        logger.info("🛑 Shutting down system. Waiting for inflight tasks to drain...")
-        for _ in range(10):
-            if dispatcher.current_inflight_load == 0:
-                break
-            await asyncio.sleep(0.5)
-        await client.close()
-        logger.info("Client cleanly exited. Good luck!")
-
-if __name__ == "__main__":
+def main():
+    signal.signal(signal.SIGINT, _signal_handler)
+    signal.signal(signal.SIGTERM, _signal_handler)
     try:
         import uvloop
         uvloop.install()
-    except ImportError:
+    except Exception:
         pass
-    asyncio.run(main())
+    try:
+        asyncio.run(main_async())
+    finally:
+        logger.info("Client cleanly exited. Good luck!")
+
+
+if __name__ == "__main__":
+    main()
