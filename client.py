@@ -23,9 +23,10 @@ logger = logging.getLogger("ContestClient")
 # 2. 异步通信基座 (Async HTTP Pool)
 # ==========================================
 class ContestPlatformClient:
-    def __init__(self, base_url: str, token: str, max_connections: int = 100):
+    def __init__(self, base_url: str, token: str, team_name: str, max_connections: int = 100):
         self.base_url = base_url.rstrip("/")
         self.token = token
+        self.team_name = team_name
         self.max_connections = max_connections
         self.session: Optional[aiohttp.ClientSession] = None
 
@@ -116,10 +117,11 @@ class ContestPlatformClient:
 # 3. 题型翻译官与推理适配层 (Task Translator)
 # ==========================================
 class TaskTranslator:
-    def __init__(self, engine_url: str, session: aiohttp.ClientSession, token: str):
+    def __init__(self, engine_url: str, session: aiohttp.ClientSession, token: str, team_name: str):
         self.engine_url = f"{engine_url.rstrip('/')}/v1/completions"
         self.session = session
         self.token = token
+        self.team_name = team_name
 
     async def process_task(self, task_data: Dict[str, Any]) -> Dict[str, Any]:
         messages = task_data.get("messages", [])
@@ -127,7 +129,7 @@ class TaskTranslator:
         processed_messages = await asyncio.gather(*tasks)
         task_data["messages"] = processed_messages
         return {
-            "user": {"token": self.token},
+            "user": {"name": self.team_name, "token": self.token},
             "msg": task_data
         }
 
@@ -258,7 +260,10 @@ class TaskDispatcher:
         except Exception as e:
             logger.error(f"💥 Inference pipeline failed for Task {task_id}: {e}")
             fallback_task_data = self._apply_anti_malicious_fallback(task_data)
-            submit_payload = {"user": {"token": self.client.token}, "msg": fallback_task_data}
+            submit_payload = {
+                "user": {"name": self.client.team_name, "token": self.client.token},
+                "msg": fallback_task_data,
+            }
         finally:
             try:
                 if submit_payload:
@@ -304,10 +309,15 @@ async def main():
 
     engine_url = f"http://127.0.0.1:{args.contestant_port}"
 
-    client = ContestPlatformClient(base_url=args.platform_url, token=args.token)
+    client = ContestPlatformClient(base_url=args.platform_url, token=args.token, team_name=args.team_name)
     await client.start()
 
-    translator = TaskTranslator(engine_url=engine_url, session=client.session, token=args.token)
+    translator = TaskTranslator(
+        engine_url=engine_url,
+        session=client.session,
+        token=args.token,
+        team_name=args.team_name,
+    )
     dispatcher = TaskDispatcher(client=client, translator=translator)
 
     stop_event = asyncio.Event()
