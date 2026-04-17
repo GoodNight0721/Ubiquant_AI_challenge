@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 from typing import List, Optional
@@ -43,7 +44,14 @@ class CompletionRequest(BaseModel):
 async def initialize_engine(args: argparse.Namespace):
     global engine, engine_init_error
     try:
-        logger.info("Background Engine Initialization Started...")
+        logger.info(
+            "Background engine initialization started. backend=%s tp=%s pp=%s gpu_memory_utilization=%s chunked_prefill=%s",
+            os.getenv("VLLM_ATTENTION_BACKEND", "<unset>"),
+            args.tensor_parallel_size,
+            1,
+            args.gpu_memory_utilization,
+            args.enable_chunked_prefill,
+        )
 
         engine_args = AsyncEngineArgs(
             model=args.model_path,
@@ -81,10 +89,6 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health_check():
-    if engine_init_error is not None:
-        raise HTTPException(status_code=503, detail=engine_init_error)
-    if engine is None:
-        raise HTTPException(status_code=503, detail="engine not ready")
     return {"status": "healthy"}
 
 

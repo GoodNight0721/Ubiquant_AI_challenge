@@ -26,6 +26,7 @@ export TEAM_NAME="${TEAM_NAME:-啊对对对队}"
 export TEAM_TOKEN="${TEAM_TOKEN:-763d6c21948d1fc1acdea211978e826d}"
 
 export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
+export VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-TRITON_ATTN}"
 
 # ==========================================
 # 架构师注入：AI 硬件底层保命环境变量
@@ -33,6 +34,31 @@ export INFERENCE_URL="${INFERENCE_URL:-http://127.0.0.1:${CONTESTANT_PORT}}"
 export NCCL_IGNORE_DISABLED_P2P=1
 export NCCL_P2P_DISABLE=1
 export VLLM_WORKER_MULTIPROC_METHOD=spawn 
+
+echo "[run.sh] VLLM_ATTENTION_BACKEND=${VLLM_ATTENTION_BACKEND}"
+python3.12 - <<'PY'
+import platform
+
+def version_or_error(module_name: str) -> str:
+    try:
+        mod = __import__(module_name)
+        return getattr(mod, "__version__", "<unknown>")
+    except Exception as exc:
+        return f"<import failed: {exc}>"
+
+try:
+    import torch
+    torch_version = torch.__version__
+    cuda_version = torch.version.cuda
+except Exception as exc:
+    torch_version = f"<import failed: {exc}>"
+    cuda_version = "<unknown>"
+
+print(f"[run.sh] Python={platform.python_version()}")
+print(f"[run.sh] torch={torch_version}")
+print(f"[run.sh] torch_cuda={cuda_version}")
+print(f"[run.sh] vllm={version_or_error('vllm')}")
+PY
 
 cleanup() {
   local exit_code=$?
