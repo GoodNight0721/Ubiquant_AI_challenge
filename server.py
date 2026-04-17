@@ -47,15 +47,16 @@ async def initialize_engine(args: argparse.Namespace):
 
         engine_args = AsyncEngineArgs(
             model=args.model_path,
-            tensor_parallel_size=1,
-            pipeline_parallel_size=args.pipeline_parallel_size,
-            gpu_memory_utilization=0.92,
+            tensor_parallel_size=args.tensor_parallel_size,
+            pipeline_parallel_size=1,
+            gpu_memory_utilization=args.gpu_memory_utilization,
             enable_chunked_prefill=args.enable_chunked_prefill,
             enforce_eager=True,
             trust_remote_code=True,
             max_model_len=4096,
             max_num_seqs=32,
             max_num_batched_tokens=4096,
+            disable_custom_all_reduce=True,
         )
 
         engine = AsyncLLMEngine.from_engine_args(engine_args)
@@ -68,7 +69,7 @@ async def initialize_engine(args: argparse.Namespace):
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(_: FastAPI):
     if parsed_args:
         asyncio.create_task(initialize_engine(parsed_args))
     yield
@@ -80,6 +81,10 @@ app = FastAPI(lifespan=lifespan)
 
 @app.get("/health")
 async def health_check():
+    if engine_init_error is not None:
+        raise HTTPException(status_code=503, detail=engine_init_error)
+    if engine is None:
+        raise HTTPException(status_code=503, detail="engine not ready")
     return {"status": "healthy"}
 
 
@@ -88,16 +93,22 @@ async def ready_check():
     if engine_init_error is not None:
         raise HTTPException(status_code=503, detail=engine_init_error)
     if engine is None:
-        raise HTTPException(status_code=503, detail="Engine is still loading, please wait.")
+        raise HTTPException(status_code=503, detail="engine not ready")
     return {"status": "ready"}
 
 
 @app.post("/v1/completions")
 async def create_completion(request: CompletionRequest, raw_request: Request):
+    if engine_init_error is not None:
+        return JSONResponse(
+            status_code=503,
+            content={"error": engine_init_error},
+        )
+
     if engine is None:
         return JSONResponse(
             status_code=503,
-            content={"error": engine_init_error or "Engine is still loading, please wait."},
+            content={"error": "Engine is still loading, please wait."},
         )
 
     request_id = f"cmpl-{uuid.uuid4().hex}"
@@ -156,31 +167,34 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
                             token_logprobs_list.append(None)
                             text_offset_list.append(current_offset)
                             tokens_list.append("")
-                        else:
-                            token_info = logprob_dict.get(prompt_token_id)
-                            if token_info:
-                                token_logprobs_list.append(token_info.logprob)
-                                tokens_list.append(token_info.decoded_token)
-                                text_offset_list.append(current_offset)
-                                current_offset += len(token_info.decoded_token)
-                            else:
-                                token_logprobs_list.append(None)
-                                text_offset_list.append(current_offset)
-                                tokens_list.append("")
+                            continue
+
+                        token_info = logprob_dict.get(prompt_token_id)
+                        if token_info is None:
+                            token_logprobs_list.append(None)
+                            text_offset_list.append(current_offset)
+                            tokens_list.append("")
+                            continue
+
+                        token_logprobs_list.append(token_info.logprob)
+                        tokens_list.append(token_info.decoded_token)
+                        text_offset_list.append(current_offset)
+                        current_offset += len(token_info.decoded_token)
 
                 if output.logprobs is not None:
                     current_offset = len(request.prompt) if request.echo else 0
                     for token_id, logprob_dict in zip(output.token_ids, output.logprobs):
                         token_info = logprob_dict.get(token_id)
-                        if token_info:
-                            token_logprobs_list.append(token_info.logprob)
-                            tokens_list.append(token_info.decoded_token)
-                            text_offset_list.append(current_offset)
-                            current_offset += len(token_info.decoded_token)
-                        else:
+                        if token_info is None:
                             token_logprobs_list.append(None)
                             text_offset_list.append(current_offset)
                             tokens_list.append("")
+                            continue
+
+                        token_logprobs_list.append(token_info.logprob)
+                        tokens_list.append(token_info.decoded_token)
+                        text_offset_list.append(current_offset)
+                        current_offset += len(token_info.decoded_token)
 
                 choice_data["logprobs"] = {
                     "tokens": tokens_list,
@@ -216,7 +230,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", type=str, required=True)
     parser.add_argument("--port", type=int, required=True)
-    parser.add_argument("--pipeline-parallel-size", type=int, default=4)
+    parser.add_argument("--tensor-parallel-size", type=int, default=4)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.6)
     parser.add_argument("--enable-chunked-prefill", action="store_true")
 
     parsed_args = parser.parse_args()

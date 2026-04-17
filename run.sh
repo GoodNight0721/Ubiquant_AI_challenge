@@ -54,7 +54,7 @@ trap cleanup EXIT INT TERM
 python3.12 "${ROOT_DIR}/server.py" \
     --model-path "${MODEL_PATH}" \
     --port "${CONTESTANT_PORT}" \
-    --pipeline-parallel-size 4 \
+    --tensor-parallel-size 4 \
     --enable-chunked-prefill \
     >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
