@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import time
 from collections import defaultdict, deque
@@ -88,6 +89,7 @@ class BucketStats:
     submit_success_count: int = 0
     protocol_failure_count: int = 0
     empty_response_count: int = 0
+    ewma_latency_s: Optional[float] = None
     latencies: Deque[float] = field(default_factory=lambda: deque(maxlen=256))
 
     def update(
@@ -102,6 +104,11 @@ class BucketStats:
     ) -> None:
         self.count += 1
         self.latencies.append(float(latency_s))
+        alpha = 0.30
+        if self.ewma_latency_s is None:
+            self.ewma_latency_s = float(latency_s)
+        else:
+            self.ewma_latency_s = alpha * float(latency_s) + (1.0 - alpha) * self.ewma_latency_s
         if on_sla:
             self.on_sla_count += 1
         if before_timeout:
@@ -166,6 +173,14 @@ class StrategyConfig:
     submit_buffer_s: float = 0.8
     endgame_margin_s: float = 3.0
     freeze_window_s: float = 2.5
+    backend_poll_interval_s: float = 0.5
+    probe_reject_threshold: int = 6
+    probe_min_gap_s: float = 15.0
+    backend_waiting_hard_cap_factor: float = 2.0
+    beta_queue: float = 0.8
+    beta_kv_cache: float = 0.7
+    gamma_queue: float = 0.35
+    delta_queue: float = 0.08
 
 
 @dataclass
@@ -182,6 +197,28 @@ class StrategyState:
     recent_timeout_rate: float
     recent_submit_fail_rate: float
     admission_frozen: bool
+    backend_running: float
+    backend_waiting: float
+    backend_kv_cache_usage: float
+    backend_state_fresh: bool
+    backend_queue_factor: float
+
+
+@dataclass
+class BackendState:
+    running: float = 0.0
+    waiting: float = 0.0
+    kv_cache_usage: float = 0.0
+    last_ok_ts: float = 0.0
+    last_error: str = ""
+
+    @property
+    def fresh(self) -> bool:
+        return self.last_ok_ts > 0.0 and (time.time() - self.last_ok_ts) <= 3.0
+
+    @property
+    def queue_factor(self) -> float:
+        return self.waiting / max(self.running, 1.0)
 
 
 @dataclass
@@ -213,14 +250,99 @@ class TaskRecord:
     submit_result: Dict[str, Any] | None = None
 
 
+class BackendStateMonitor:
+    METRIC_PATTERNS = {
+        "running": [
+            re.compile(r"vllm:num_requests_running\s+([0-9eE+.\-]+)"),
+            re.compile(r"vllm_num_requests_running\s+([0-9eE+.\-]+)"),
+        ],
+        "waiting": [
+            re.compile(r"vllm:num_requests_waiting\s+([0-9eE+.\-]+)"),
+            re.compile(r"vllm_num_requests_waiting\s+([0-9eE+.\-]+)"),
+        ],
+        "kv_cache_usage": [
+            re.compile(r"vllm:gpu_cache_usage_perc\s+([0-9eE+.\-]+)"),
+            re.compile(r"vllm_gpu_cache_usage_perc\s+([0-9eE+.\-]+)"),
+        ],
+    }
+
+    def __init__(self, session: aiohttp.ClientSession, metrics_url: str, poll_interval_s: float):
+        self.session = session
+        self.metrics_url = metrics_url
+        self.poll_interval_s = max(0.2, poll_interval_s)
+        self.state = BackendState()
+        self.task: Optional[asyncio.Task] = None
+
+    async def start(self) -> None:
+        self.task = asyncio.create_task(self._run())
+
+    async def close(self) -> None:
+        if self.task is not None:
+            self.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.task
+
+    def snapshot(self) -> BackendState:
+        return BackendState(
+            running=self.state.running,
+            waiting=self.state.waiting,
+            kv_cache_usage=self.state.kv_cache_usage,
+            last_ok_ts=self.state.last_ok_ts,
+            last_error=self.state.last_error,
+        )
+
+    def _extract_metric(self, body: str, name: str) -> Optional[float]:
+        for pattern in self.METRIC_PATTERNS[name]:
+            match = pattern.search(body)
+            if match:
+                try:
+                    return float(match.group(1))
+                except ValueError:
+                    return None
+        return None
+
+    async def _run(self) -> None:
+        while not STOP:
+            try:
+                async with self.session.get(self.metrics_url) as resp:
+                    if resp.status != 200:
+                        self.state.last_error = f"metrics status={resp.status}"
+                    else:
+                        body = await resp.text()
+                        running = self._extract_metric(body, "running")
+                        waiting = self._extract_metric(body, "waiting")
+                        kv_cache = self._extract_metric(body, "kv_cache_usage")
+                        if running is not None:
+                            self.state.running = running
+                        if waiting is not None:
+                            self.state.waiting = waiting
+                        if kv_cache is not None:
+                            self.state.kv_cache_usage = kv_cache
+                        self.state.last_ok_ts = time.time()
+                        self.state.last_error = ""
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.state.last_error = str(exc)
+            await asyncio.sleep(self.poll_interval_s)
+
+
 class StrategyEngine:
     def __init__(self, config: StrategyConfig, stats: OnlineStats, tokenizer: Any, contest_duration_s: Optional[float]):
         self.config = config
         self.stats = stats
         self.tokenizer = tokenizer
         self.contest_duration_s = contest_duration_s
+        self.reject_streaks: Dict[Tuple[Any, ...], int] = defaultdict(int)
+        self.last_probe_ts: Dict[Tuple[Any, ...], float] = {}
 
-    def build_state(self, records: Dict[int, TaskRecord], started_at: float, admission_frozen_until: float) -> StrategyState:
+    def build_state(
+        self,
+        records: Dict[int, TaskRecord],
+        started_at: float,
+        admission_frozen_until: float,
+        backend: Optional[BackendState],
+    ) -> StrategyState:
         now = time.time()
         active = [r for r in records.values() if r.state in {"asked", "queued", "executing"}]
         type_active: Dict[str, int] = defaultdict(int)
@@ -243,6 +365,12 @@ class StrategyEngine:
 
         elapsed = now - started_at
         remaining = None if self.contest_duration_s is None else max(0.0, self.contest_duration_s - elapsed)
+        backend_running = backend.running if backend else 0.0
+        backend_waiting = backend.waiting if backend else 0.0
+        backend_kv_cache_usage = backend.kv_cache_usage if backend else 0.0
+        backend_state_fresh = backend.fresh if backend else False
+        local_queue_factor = queued / max(1, self.config.execution_slots) + 0.5 * executing / max(1, self.config.execution_slots)
+        backend_queue_factor = backend.queue_factor if backend_state_fresh else local_queue_factor
         return StrategyState(
             now=now,
             contest_elapsed_s=elapsed,
@@ -256,6 +384,11 @@ class StrategyEngine:
             recent_timeout_rate=timeout_rate,
             recent_submit_fail_rate=submit_fail_rate,
             admission_frozen=now < admission_frozen_until,
+            backend_running=backend_running,
+            backend_waiting=backend_waiting,
+            backend_kv_cache_usage=backend_kv_cache_usage,
+            backend_state_fresh=backend_state_fresh,
+            backend_queue_factor=backend_queue_factor,
         )
 
     def stop_taking_new_tasks(self, state: StrategyState) -> bool:
@@ -407,12 +540,38 @@ class StrategyEngine:
         load = state.active_count / max(1, self.config.admission_inventory_cap)
         threshold = self.config.base_threshold
         threshold += 0.06 * load
+        threshold += 0.04 * min(state.backend_queue_factor, 3.0)
         threshold += 0.4 * state.recent_timeout_rate
         threshold += 0.25 * state.recent_submit_fail_rate
         threshold += 0.25 * state.recent_protocol_fail_rate
         return threshold
 
+    def _latency_multiplier(self, state: StrategyState) -> float:
+        kv_excess = max(0.0, state.backend_kv_cache_usage - 0.7)
+        return 1.0 + self.config.beta_queue * min(state.backend_queue_factor, 4.0) + self.config.beta_kv_cache * kv_excess
+
+    def _should_force_probe(
+        self,
+        key: Tuple[Any, ...],
+        stats: Optional[BucketStats],
+        state: StrategyState,
+    ) -> bool:
+        now = time.time()
+        if state.backend_queue_factor >= 2.5:
+            return False
+        if state.queued_count >= self.config.max_queue_backlog:
+            return False
+        if state.executing_count >= self.config.execution_slots:
+            return False
+        last_probe = self.last_probe_ts.get(key, 0.0)
+        if now - last_probe < self.config.probe_min_gap_s:
+            return False
+        if stats is None or stats.count <= 0:
+            return True
+        return self.reject_streaks.get(key, 0) >= self.config.probe_reject_threshold
+
     def pre_ask_decision(self, overview: Dict[str, Any], state: StrategyState) -> Dict[str, Any]:
+        primary_key = self._overview_keys(overview)[0]
         if state.admission_frozen:
             return {"accept": False, "reason": "admission_frozen"}
         if self.stop_taking_new_tasks(state):
@@ -440,22 +599,38 @@ class StrategyEngine:
         prior_on = self._prior_on_sla(overview)
         prior_miss = self._prior_miss_timeout(overview, state)
         p_on, p_miss, p75 = self._mix_with_stats(prior_on, prior_miss, stats)
-        t_guard = max(default_time, p75 or 0.0, 0.35)
+        ewma = stats.ewma_latency_s if stats and stats.ewma_latency_s is not None else None
+        t_guard = max(default_time, p75 or 0.0, ewma or 0.0, 0.35)
+        t_guard *= self._latency_multiplier(state)
+        p_on = clamp01(p_on * math.exp(-self.config.gamma_queue * min(state.backend_queue_factor, 4.0)))
+        p_miss = clamp01(p_miss + self.config.delta_queue * min(state.backend_queue_factor, 4.0))
         reward = float(overview.get("target_reward", 0.0) or 0.0)
-        penalty = 0.03 * risk_cost + 0.06 * state.queued_count + 0.4 * state.recent_protocol_fail_rate
+        penalty = 0.03 * risk_cost + 0.06 * state.queued_count + 0.10 * min(state.backend_queue_factor, 3.0) + 0.4 * state.recent_protocol_fail_rate
         score = (reward * p_on - self.config.negative_reward_multiplier * reward * p_miss) / max(t_guard, 0.25)
         score -= penalty
         threshold = self._dynamic_threshold(state)
+        accept = score >= threshold
+        probe = False
+        if not accept and self._should_force_probe(primary_key, stats, state):
+            probe = True
+            accept = True
+        if accept:
+            self.reject_streaks[primary_key] = 0
+            if probe:
+                self.last_probe_ts[primary_key] = time.time()
+        else:
+            self.reject_streaks[primary_key] += 1
         return {
-            "accept": score >= threshold,
-            "reason": "score_ok" if score >= threshold else "score_too_low",
+            "accept": accept,
+            "reason": "probe" if probe else ("score_ok" if score >= threshold else "score_too_low"),
             "score": score,
             "threshold": threshold,
             "t_guard": t_guard,
             "p_on_sla": p_on,
             "p_miss_timeout": p_miss,
             "risk_cost": risk_cost,
-            "pre_key": self._overview_keys(overview)[0],
+            "pre_key": primary_key,
+            "probe": probe,
         }
 
     def _token_count(self, text: str) -> int:
@@ -530,10 +705,15 @@ class StrategyEngine:
         prior_on = self._prior_on_sla(overview)
         prior_miss = self._prior_miss_timeout(overview, state)
         p_on, p_miss, p75 = self._mix_with_stats(prior_on, prior_miss, stats)
-        t_guard = max(default_time, p75 or 0.0, 0.35)
+        ewma = stats.ewma_latency_s if stats and stats.ewma_latency_s is not None else None
+        t_guard = max(default_time, p75 or 0.0, ewma or 0.0, 0.35)
+        t_guard *= self._latency_multiplier(state)
+        p_on = clamp01(p_on * math.exp(-self.config.gamma_queue * min(state.backend_queue_factor, 4.0)))
+        p_miss = clamp01(p_miss + self.config.delta_queue * min(state.backend_queue_factor, 4.0))
         reward = float(overview.get("target_reward", 0.0) or 0.0)
         post_risk_cost = self._postask_risk_cost(overview, post_features)
-        penalty = 0.04 * post_risk_cost + 0.08 * state.queued_count + 0.6 * state.recent_protocol_fail_rate
+        backend_cost = min(state.backend_queue_factor, 4.0) * TYPE_RISK.get(overview.get("eval_request_type", ""), 2.0)
+        penalty = 0.04 * post_risk_cost + 0.08 * state.queued_count + 0.10 * min(state.backend_queue_factor, 4.0) + 0.6 * state.recent_protocol_fail_rate
         score = (reward * p_on - self.config.negative_reward_multiplier * reward * p_miss) / max(t_guard, 0.25)
         score -= penalty
 
@@ -544,7 +724,7 @@ class StrategyEngine:
         sla_s = SLA_SECONDS.get(overview.get("target_sla", "Bronze"), 6.0)
         time_to_sla = max(0.0, sla_s - (time.time() - record.ask_ts))
         urgency = 1.0 if time_to_sla <= 0 else min(1.0, 1.0 - time_to_sla / max(sla_s, 1e-3))
-        priority = score + 2.0 * urgency + 0.15 * reward
+        priority = 1.0 * score + 1.8 * urgency - 0.25 * backend_cost + 0.15 * reward
         return {
             "post_key": post_keys[0],
             "score": score,
@@ -556,12 +736,13 @@ class StrategyEngine:
             "freeze_admission": p_miss >= 0.25 or state.queued_count >= self.config.max_queue_backlog,
         }
 
-    def queue_priority(self, record: TaskRecord, now: float) -> float:
+    def queue_priority(self, record: TaskRecord, now: float, state: StrategyState) -> float:
         sla_s = SLA_SECONDS.get(record.overview.get("target_sla", "Bronze"), 6.0)
         elapsed = max(0.0, now - record.ask_ts)
         time_to_sla = max(0.0, sla_s - elapsed)
         urgency = 1.0 if time_to_sla <= 0 else min(1.0, 1.0 - time_to_sla / max(sla_s, 1e-3))
-        return record.post_priority + 1.5 * urgency
+        backend_cost = min(state.backend_queue_factor, 4.0) * TYPE_RISK.get(record.overview.get("eval_request_type", ""), 2.0)
+        return 1.0 * record.post_priority + 1.8 * urgency - 0.25 * backend_cost
 
 
 class ContestClient:
@@ -575,18 +756,21 @@ class ContestClient:
         self.query_interval = args.query_interval
         self.request_timeout = aiohttp.ClientTimeout(total=args.http_timeout)
         self.session: aiohttp.ClientSession | None = None
+        self.backend_monitor: Optional[BackendStateMonitor] = None
         model_path = os.environ.get("MODEL_PATH") or runtime_cfg.get("model_path")
         self.tokenizer = AutoTokenizer.from_pretrained(model_path) if model_path else None
         duration_s = runtime_cfg.get("duration_s")
         self.contest_duration_s = float(duration_s) if duration_s else None
         execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "1"))))
         queue_cap = int(os.environ.get("CLIENT_MAX_QUEUE_BACKLOG", str(max(1, self.max_inflight - execution_slots))))
+        backend_poll_interval = float(os.environ.get("CLIENT_BACKEND_POLL_INTERVAL", "0.5"))
         self.stats = OnlineStats()
         self.strategy = StrategyEngine(
             StrategyConfig(
                 admission_inventory_cap=self.max_inflight,
                 execution_slots=execution_slots,
                 max_queue_backlog=queue_cap,
+                backend_poll_interval_s=backend_poll_interval,
             ),
             self.stats,
             self.tokenizer,
@@ -606,12 +790,20 @@ class ContestClient:
         logger.info("Async HTTP Pool initialized. limit=100")
         await self.register()
         await self.wait_inference_ready()
+        metrics_url = os.environ.get("CLIENT_BACKEND_METRICS_URL", f"{self.inference_url}/metrics")
+        self.backend_monitor = BackendStateMonitor(
+            self.session,
+            metrics_url,
+            self.strategy.config.backend_poll_interval_s,
+        )
+        await self.backend_monitor.start()
         self.scheduler_task = asyncio.create_task(self.scheduler_loop())
         logger.info(
-            "System registered and inference ready. admission_cap=%s execution_slots=%s queue_cap=%s",
+            "System registered and inference ready. admission_cap=%s execution_slots=%s queue_cap=%s metrics=%s",
             self.strategy.config.admission_inventory_cap,
             self.strategy.config.execution_slots,
             self.strategy.config.max_queue_backlog,
+            metrics_url,
         )
         await self.dispatch_loop()
 
@@ -620,6 +812,8 @@ class ContestClient:
             self.scheduler_task.cancel()
             with contextlib.suppress(Exception):
                 await self.scheduler_task
+        if self.backend_monitor is not None:
+            await self.backend_monitor.close()
         if self.background:
             await asyncio.gather(*self.background, return_exceptions=True)
         if self.session is not None:
@@ -627,7 +821,8 @@ class ContestClient:
             logger.info("Async HTTP Pool safely closed.")
 
     def current_state(self) -> StrategyState:
-        return self.strategy.build_state(self.records, self.started_at, self.admission_frozen_until)
+        backend = self.backend_monitor.snapshot() if self.backend_monitor is not None else None
+        return self.strategy.build_state(self.records, self.started_at, self.admission_frozen_until, backend)
 
     async def register(self):
         assert self.session is not None
@@ -711,11 +906,12 @@ class ContestClient:
                 decision = self.strategy.pre_ask_decision(overview, state)
                 if not decision.get("accept"):
                     logger.info(
-                        "[SKIP] task=%s type=%s sla=%s reason=%s",
+                        "[SKIP] task=%s type=%s sla=%s reason=%s backend_q=%.2f",
                         overview.get("task_id"),
                         overview.get("eval_request_type"),
                         overview.get("target_sla"),
                         decision.get("reason"),
+                        state.backend_queue_factor,
                     )
                     await asyncio.sleep(self.query_interval)
                     continue
@@ -754,7 +950,7 @@ class ContestClient:
                     )
                 self.queue.append(record.task_id)
                 logger.info(
-                    "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f",
+                    "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f probe=%s backend_q=%.2f",
                     record.task_id,
                     overview.get("eval_request_type"),
                     overview.get("target_sla"),
@@ -762,6 +958,8 @@ class ContestClient:
                     record.post_score,
                     len(self.queue),
                     record.post_risk_cost,
+                    decision.get("probe", False),
+                    self.current_state().backend_queue_factor,
                 )
             except Exception as exc:
                 logger.error("Dispatcher error: %s", exc)
@@ -777,7 +975,12 @@ class ContestClient:
             if self.execution_sem.locked():
                 await asyncio.sleep(0.05)
                 continue
-            record = self.pick_next_record()
+            state = self.current_state()
+            hard_cap = self.strategy.config.backend_waiting_hard_cap_factor * max(1, self.strategy.config.execution_slots)
+            if state.backend_state_fresh and state.backend_waiting >= hard_cap:
+                await asyncio.sleep(0.05)
+                continue
+            record = self.pick_next_record(state)
             if record is None:
                 await asyncio.sleep(0.05)
                 continue
@@ -786,7 +989,7 @@ class ContestClient:
             self.background.add(task)
             task.add_done_callback(self.background.discard)
 
-    def pick_next_record(self) -> Optional[TaskRecord]:
+    def pick_next_record(self, state: StrategyState) -> Optional[TaskRecord]:
         if not self.queue:
             return None
         now = time.time()
@@ -796,7 +999,7 @@ class ContestClient:
             record = self.records.get(task_id)
             if record is None or record.state != "queued":
                 continue
-            priority = self.strategy.queue_priority(record, now)
+            priority = self.strategy.queue_priority(record, now, state)
             if best_priority is None or priority > best_priority:
                 best_priority = priority
                 best_index = idx
