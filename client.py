@@ -24,7 +24,7 @@ logger = logging.getLogger("ContestClient")
 
 STOP = False
 
-SLA_SECONDS = {
+DEFAULT_SLA_SECONDS = {
     "Bronze": 10.0,
     "Silver": 8.0,
     "Gold": 6.0,
@@ -34,6 +34,33 @@ SLA_SECONDS = {
     "Glorious": 0.8,
     "Supreme": 0.5,
 }
+
+
+def build_sla_seconds(runtime_cfg: Dict[str, Any]) -> Dict[str, float]:
+    sla_seconds = dict(DEFAULT_SLA_SECONDS)
+    raw_levels = runtime_cfg.get("sla_levels") or {}
+    if not isinstance(raw_levels, dict):
+        return sla_seconds
+
+    for level, cfg in raw_levels.items():
+        if not isinstance(cfg, dict):
+            continue
+
+        raw_val = (
+            cfg.get("max_latency")
+            or cfg.get("latency_max")
+            or cfg.get("ttft_avg")
+        )
+
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+
+        if val > 0:
+            sla_seconds[level] = val
+
+    return sla_seconds
 
 SLA_RISK = {
     "Bronze": 1.0,
@@ -786,7 +813,7 @@ class StrategyEngine:
             score -= 1.0
             p_miss = max(p_miss, 0.45)
 
-        sla_s = SLA_SECONDS.get(overview.get("target_sla", "Bronze"), 6.0)
+        sla_s = self.sla_seconds.get(overview.get("target_sla", "Bronze"), 6.0)
         time_to_sla = max(0.0, sla_s - (time.time() - record.ask_ts))
         urgency = 1.0 if time_to_sla <= 0 else min(1.0, 1.0 - time_to_sla / max(sla_s, 1e-3))
         priority = 1.0 * score + 1.8 * urgency - 0.25 * backend_cost + 0.15 * reward
@@ -802,7 +829,7 @@ class StrategyEngine:
         }
 
     def queue_priority(self, record: TaskRecord, now: float, state: StrategyState) -> float:
-        sla_s = SLA_SECONDS.get(record.overview.get("target_sla", "Bronze"), 6.0)
+        sla_s = self.sla_seconds.get(record.overview.get("target_sla", "Bronze"), 6.0)
         elapsed = max(0.0, now - record.ask_ts)
         time_to_sla = max(0.0, sla_s - elapsed)
         urgency = 1.0 if time_to_sla <= 0 else min(1.0, 1.0 - time_to_sla / max(sla_s, 1e-3))
@@ -813,6 +840,7 @@ class StrategyEngine:
 class ContestClient:
     def __init__(self, args: argparse.Namespace):
         runtime_cfg = load_runtime_config()
+        self.sla_seconds = build_sla_seconds(runtime_cfg)
         self.platform_url = args.platform_url.rstrip("/")
         self.inference_url = f"http://127.0.0.1:{args.contestant_port}"
         self.token = args.token
@@ -842,6 +870,7 @@ class ContestClient:
             self.tokenizer,
             self.contest_duration_s,
         )
+        self.strategy.sla_seconds = self.sla_seconds
         self.execution_sem = asyncio.Semaphore(execution_slots)
         self.records: Dict[int, TaskRecord] = {}
         self.queue: List[int] = []
@@ -1297,3 +1326,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

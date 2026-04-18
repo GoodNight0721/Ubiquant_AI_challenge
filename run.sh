@@ -17,8 +17,8 @@ export CONTESTANT_PORT="${CONTESTANT_PORT:-9000}"
 export PLATFORM_URL="${PLATFORM_URL:-http://10.0.0.1:8003}"
 export MODEL_PATH="${MODEL_PATH:-/mnt/model/Qwen3-32B}"
 export CONFIG_PATH="${CONFIG_PATH:-/mnt/config/contest.json}"
-export TEAM_NAME="${TEAM_NAME:-team}"
-export TEAM_TOKEN="${TEAM_TOKEN:-token}"
+export TEAM_NAME="啊对对对队"
+export TEAM_TOKEN="763d6c21948d1fc1acdea211978e826d"
 export INFERENCE_URL="http://127.0.0.1:${CONTESTANT_PORT}"
 
 # 关键：给 client 一个稳定默认值，但 client 最终会以 /v1/models 实际返回为准
@@ -133,7 +133,7 @@ cleanup_gpu_workers
 
 python3.12 -m vllm.entrypoints.openai.api_server \
   --model "${MODEL_PATH}" \
-  --host 127.0.0.1 \
+  --host 0.0.0.0 \
   --port "${CONTESTANT_PORT}" \
   --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}" \
@@ -153,7 +153,7 @@ import urllib.request
 
 port = int(sys.argv[1])
 url = f"http://127.0.0.1:{port}/v1/models"
-deadline = time.time() + 270.0
+deadline = time.time() + 1000.0
 last_error = None
 
 while time.time() < deadline:
@@ -185,3 +185,4 @@ CLIENT_PID=$!
 echo "${CLIENT_PID}" > "${CLIENT_PID_FILE}"
 
 wait -n "${SERVER_PID}" "${CLIENT_PID}"
+
