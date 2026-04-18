@@ -21,6 +21,9 @@ export TEAM_NAME="${TEAM_NAME:-team}"
 export TEAM_TOKEN="${TEAM_TOKEN:-token}"
 export INFERENCE_URL="http://127.0.0.1:${CONTESTANT_PORT}"
 
+# 关键：给 client 一个稳定默认值，但 client 最终会以 /v1/models 实际返回为准
+export MODEL_NAME="${MODEL_NAME:-${MODEL_PATH}}"
+
 # Stable defaults for PCIe 4x5090
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 if [[ -x "${CUDA_HOME}/bin/ptxas" ]]; then
@@ -143,6 +146,7 @@ SERVER_PID=$!
 echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
 
 python3.12 - "${CONTESTANT_PORT}" <<'PY'
+import json
 import sys
 import time
 import urllib.error
@@ -152,14 +156,20 @@ port = int(sys.argv[1])
 url = f"http://127.0.0.1:{port}/v1/models"
 deadline = time.time() + 55.0
 last_error = None
+
 while time.time() < deadline:
     try:
         with urllib.request.urlopen(url, timeout=2.0) as resp:
             if resp.status == 200:
+                body = json.loads(resp.read().decode("utf-8"))
+                models = body.get("data", [])
+                model_ids = [m.get("id") for m in models if isinstance(m, dict)]
+                print(f"[run.sh] inference ready, models={model_ids}")
                 sys.exit(0)
     except Exception as exc:
         last_error = exc
     time.sleep(0.5)
+
 print(f"server did not become ready in time: {last_error}", file=sys.stderr)
 sys.exit(1)
 PY

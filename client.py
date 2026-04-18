@@ -250,6 +250,71 @@ class TaskRecord:
     submit_result: Dict[str, Any] | None = None
 
 
+class TemplateEngine:
+    def __init__(self, tokenizer: Any):
+        self.tokenizer = tokenizer
+
+    def get_messages(self, overview: Dict[str, Any], task_msg: Dict[str, Any]) -> List[Dict[str, str]]:
+        req_type = str(task_msg.get("eval_request_type") or overview.get("eval_request_type") or "")
+        raw_prompt = task_msg.get("prompt", "")
+        target_sla = str(overview.get("target_sla", ""))
+        gen_kwargs = task_msg.get("eval_gen_kwargs") or {}
+        temperature = float(gen_kwargs.get("temperature", 0.0) or 0.0)
+
+        if "loglikelihood" in req_type:
+            return [
+                {"role": "system", "content": "You are a precise expert. Choose the correct option immediately. NO explanation."},
+                {"role": "user", "content": raw_prompt},
+            ]
+
+        if req_type == "generate_until" and target_sla in {"Supreme", "Glorious", "Stellar"}:
+            return [
+                {"role": "system", "content": "You are an exact answering system. Output ONLY the final answer. NO reasoning. NO <think> tags. NO extra words."},
+                {"role": "user", "content": raw_prompt},
+            ]
+
+        if req_type == "generate_until" and target_sla not in {"Supreme", "Glorious", "Stellar"} and temperature > 0.3:
+            return [
+                {"role": "system", "content": "You are a helpful, creative assistant. Provide a direct response. Do NOT use <think> tags."},
+                {"role": "user", "content": raw_prompt},
+            ]
+
+        if req_type == "generate_until" and target_sla in {"Diamond", "Platinum"} and temperature <= 0.3:
+            return [
+                {"role": "system", "content": "You are a concise mathematician. State exactly ONE core equation or key logical step, then provide the final answer."},
+                {"role": "user", "content": raw_prompt},
+            ]
+
+        if req_type == "generate_until" and target_sla in {"Gold", "Silver", "Bronze"} and temperature <= 0.3:
+            return [
+                {"role": "system", "content": "You are an elite logical solver. You MUST think step-by-step deeply before providing the final answer."},
+                {"role": "user", "content": raw_prompt},
+            ]
+
+        return [
+            {"role": "system", "content": "You are a helpful assistant. Provide a direct response."},
+            {"role": "user", "content": raw_prompt},
+        ]
+
+    def render_prompt(self, messages: List[Dict[str, str]], add_generation_prompt: bool = False) -> str:
+        if self.tokenizer is not None and hasattr(self.tokenizer, "apply_chat_template"):
+            try:
+                return self.tokenizer.apply_chat_template(
+                    messages,
+                    tokenize=False,
+                    add_generation_prompt=add_generation_prompt,
+                )
+            except Exception:
+                pass
+
+        parts: List[str] = []
+        for msg in messages:
+            parts.append(f"{msg.get('role', 'user').upper()}: {msg.get('content', '')}")
+        if add_generation_prompt:
+            parts.append("ASSISTANT:")
+        return "\n".join(parts)
+
+
 class BackendStateMonitor:
     METRIC_PATTERNS = {
         "running": [
@@ -759,6 +824,7 @@ class ContestClient:
         self.backend_monitor: Optional[BackendStateMonitor] = None
         model_path = os.environ.get("MODEL_PATH") or runtime_cfg.get("model_path")
         self.tokenizer = AutoTokenizer.from_pretrained(model_path) if model_path else None
+        self.template_engine = TemplateEngine(self.tokenizer)
         duration_s = runtime_cfg.get("duration_s")
         self.contest_duration_s = float(duration_s) if duration_s else None
         execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "1"))))
@@ -1013,7 +1079,7 @@ class ContestClient:
         record.start_exec_ts = time.time()
         try:
             for msg in record.task.get("messages", []):
-                await self.process_message(msg)
+                await self.process_message(record.overview, msg)
             record.empty_response = self.is_empty_submission(record.task)
         except Exception as exc:
             logger.error("Task-level failure for %s: %s", record.task_id, exc)
@@ -1106,36 +1172,39 @@ class ContestClient:
             msg["response"] = None
             msg["accuracy"] = float(-1e30)
 
-    async def process_message(self, msg: Dict[str, Any]):
+    async def process_message(self, overview: Dict[str, Any], msg: Dict[str, Any]):
         rt = msg.get("eval_request_type")
+        messages = self.template_engine.get_messages(overview, msg)
         if rt == "generate_until":
-            msg["response"] = await self.generate(msg["prompt"], msg.get("eval_gen_kwargs") or {})
+            msg["response"] = await self.generate(messages, msg.get("eval_gen_kwargs") or {})
             msg["accuracy"] = None
         elif rt == "loglikelihood":
             msg["response"] = None
-            msg["accuracy"] = await self.loglikelihood(msg["prompt"], msg.get("eval_continuation", ""))
+            prompt = self.template_engine.render_prompt(messages, add_generation_prompt=True)
+            msg["accuracy"] = await self.loglikelihood(prompt, msg.get("eval_continuation", ""))
         elif rt == "loglikelihood_rolling":
             msg["response"] = None
-            msg["accuracy"] = await self.rolling_loglikelihood(msg["prompt"])
+            prompt = self.template_engine.render_prompt(messages, add_generation_prompt=False)
+            msg["accuracy"] = await self.rolling_loglikelihood(prompt)
         else:
             raise RuntimeError(f"unknown request type: {rt}")
 
-    async def generate(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
+    async def generate(self, messages: List[Dict[str, str]], gen_kwargs: Dict[str, Any]) -> str:
         assert self.session is not None
         payload = {
             "model": os.environ.get("MODEL_NAME", "Qwen3-32B"),
-            "prompt": prompt,
+            "messages": messages,
             "max_tokens": int(gen_kwargs.get("max_gen_toks", 256) or 256),
             "temperature": float(gen_kwargs.get("temperature", 0.0) or 0.0),
             "top_p": float(gen_kwargs.get("top_p", 1.0) or 1.0),
             "top_k": int(gen_kwargs.get("top_k", -1) or -1),
             "stop": gen_kwargs.get("until") or [],
         }
-        async with self.session.post(f"{self.inference_url}/v1/completions", json=payload) as resp:
+        async with self.session.post(f"{self.inference_url}/v1/chat/completions", json=payload) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"generate failed: {resp.status} {await resp.text()}")
             data = await resp.json()
-            return data["choices"][0]["text"]
+            return data["choices"][0]["message"]["content"]
 
     async def echoed_logprobs(self, text: str) -> List[Optional[float]]:
         assert self.session is not None
