@@ -991,8 +991,8 @@ def make_args() -> argparse.Namespace:
     parser.add_argument("--contestant-port", type=int, required=True)
     parser.add_argument("--token", type=str, required=True)
     parser.add_argument("--team-name", type=str, required=True)
-    parser.add_argument("--max-inflight", type=int, default=4)
-    parser.add_argument("--query-interval", type=float, default=0.08)
+    parser.add_argument("--max-inflight", type=int, default=5)
+    parser.add_argument("--query-interval", type=float, default=0.05)
     parser.add_argument("--http-timeout", type=float, default=60.0)
     return parser.parse_args()
 
