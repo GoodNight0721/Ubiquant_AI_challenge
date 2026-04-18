@@ -162,3 +162,4 @@ CLIENT_PID=$!
 echo "${CLIENT_PID}" > "${CLIENT_PID_FILE}"
 
 wait -n "${SERVER_PID}" "${CLIENT_PID}"
+
