@@ -1217,13 +1217,34 @@ class ContestClient:
 
     async def generate(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
         assert self.session is not None
+        def safe_float(name: str, default: float) -> float:
+            value = gen_kwargs.get(name, default)
+            if value is None:
+                return default
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+
+        def safe_int(name: str, default: int) -> int:
+            value = gen_kwargs.get(name, default)
+            if value is None:
+                return default
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return default
+
         payload = {
             "model": os.environ.get("MODEL_NAME", "Qwen3-32B"),
             "prompt": prompt,
-            "max_tokens": int(gen_kwargs.get("max_gen_toks", 256) or 256),
-            "temperature": float(gen_kwargs.get("temperature", 0.0) or 0.0),
-            "top_p": float(gen_kwargs.get("top_p", 1.0) or 1.0),
-            "top_k": int(gen_kwargs.get("top_k", -1) or -1),
+            "max_tokens": safe_int("max_gen_toks", 256),
+            "temperature": safe_float("temperature", 0.0),
+            "top_p": safe_float("top_p", 1.0),
+            "top_k": safe_int("top_k", -1),
+            "repetition_penalty": safe_float("repetition_penalty", 1.0),
+            "frequency_penalty": safe_float("frequency_penalty", 0.0),
+            "presence_penalty": safe_float("presence_penalty", 0.0),
             "stop": gen_kwargs.get("until") or [],
         }
         async with self.session.post(f"{self.inference_url}/v1/completions", json=payload) as resp:
