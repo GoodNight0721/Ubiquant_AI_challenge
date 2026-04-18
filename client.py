@@ -776,6 +776,12 @@ class ContestClient:
             self.tokenizer,
             self.contest_duration_s,
         )
+        execution_mode = os.environ.get("VLLM_EXECUTION_MODE", "eager").strip().lower()
+        graph_dispatch_mode = os.environ.get("CLIENT_GRAPH_FRIENDLY_DISPATCH", "auto").strip().lower()
+        self.cuda_graph_mode = execution_mode in {"graph", "cuda_graph", "cudagraph", "graphs"}
+        self.graph_friendly_dispatch = self.cuda_graph_mode if graph_dispatch_mode == "auto" else graph_dispatch_mode in {"1", "true", "yes", "on"}
+        self.graph_signature_bonus = float(os.environ.get("CLIENT_GRAPH_SIGNATURE_BONUS", "0.18"))
+        self.last_execution_signature: Optional[Tuple[str, str]] = None
         self.execution_sem = asyncio.Semaphore(execution_slots)
         self.records: Dict[int, TaskRecord] = {}
         self.queue: List[int] = []
@@ -799,11 +805,13 @@ class ContestClient:
         await self.backend_monitor.start()
         self.scheduler_task = asyncio.create_task(self.scheduler_loop())
         logger.info(
-            "System registered and inference ready. admission_cap=%s execution_slots=%s queue_cap=%s metrics=%s",
+            "System registered and inference ready. admission_cap=%s execution_slots=%s queue_cap=%s metrics=%s cuda_graph_mode=%s graph_friendly_dispatch=%s",
             self.strategy.config.admission_inventory_cap,
             self.strategy.config.execution_slots,
             self.strategy.config.max_queue_backlog,
             metrics_url,
+            self.cuda_graph_mode,
+            self.graph_friendly_dispatch,
         )
         await self.dispatch_loop()
 
@@ -989,6 +997,13 @@ class ContestClient:
             self.background.add(task)
             task.add_done_callback(self.background.discard)
 
+    def _execution_signature(self, record: TaskRecord) -> Tuple[str, str]:
+        req_type = record.overview.get("eval_request_type", "")
+        complexity = ""
+        if record.post_key:
+            complexity = str(record.post_key[-1])
+        return req_type, complexity
+
     def pick_next_record(self, state: StrategyState) -> Optional[TaskRecord]:
         if not self.queue:
             return None
@@ -1000,6 +1015,12 @@ class ContestClient:
             if record is None or record.state != "queued":
                 continue
             priority = self.strategy.queue_priority(record, now, state)
+            if self.graph_friendly_dispatch and self.last_execution_signature is not None:
+                signature = self._execution_signature(record)
+                if signature == self.last_execution_signature:
+                    priority += self.graph_signature_bonus
+                elif signature[0] == self.last_execution_signature[0]:
+                    priority += 0.5 * self.graph_signature_bonus
             if best_priority is None or priority > best_priority:
                 best_priority = priority
                 best_index = idx
@@ -1011,6 +1032,8 @@ class ContestClient:
     async def handle_task(self, record: TaskRecord):
         record.state = "executing"
         record.start_exec_ts = time.time()
+        if self.graph_friendly_dispatch:
+            self.last_execution_signature = self._execution_signature(record)
         try:
             for msg in record.task.get("messages", []):
                 await self.process_message(msg)
