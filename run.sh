@@ -138,7 +138,6 @@ python3.12 -m vllm.entrypoints.openai.api_server \
   --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}" \
   --max-model-len "${MAX_MODEL_LEN}" \
-  --enforce-eager \
   --disable-custom-all-reduce \
   --attention-backend "${ATTENTION_BACKEND}" \
   >"${SERVER_LOG}" 2>&1 &
@@ -154,7 +153,7 @@ import urllib.request
 
 port = int(sys.argv[1])
 url = f"http://127.0.0.1:{port}/v1/models"
-deadline = time.time() + 55.0
+deadline = time.time() + 270.0
 last_error = None
 
 while time.time() < deadline:

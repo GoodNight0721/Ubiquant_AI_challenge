@@ -1079,7 +1079,7 @@ class ContestClient:
         record.start_exec_ts = time.time()
         try:
             for msg in record.task.get("messages", []):
-                await self.process_message(record.overview, msg)
+                await self.process_message(msg)
             record.empty_response = self.is_empty_submission(record.task)
         except Exception as exc:
             logger.error("Task-level failure for %s: %s", record.task_id, exc)
@@ -1172,39 +1172,36 @@ class ContestClient:
             msg["response"] = None
             msg["accuracy"] = float(-1e30)
 
-    async def process_message(self, overview: Dict[str, Any], msg: Dict[str, Any]):
+    async def process_message(self, msg: Dict[str, Any]):
         rt = msg.get("eval_request_type")
-        messages = self.template_engine.get_messages(overview, msg)
         if rt == "generate_until":
-            msg["response"] = await self.generate(messages, msg.get("eval_gen_kwargs") or {})
+            msg["response"] = await self.generate(msg["prompt"], msg.get("eval_gen_kwargs") or {})
             msg["accuracy"] = None
         elif rt == "loglikelihood":
             msg["response"] = None
-            prompt = self.template_engine.render_prompt(messages, add_generation_prompt=True)
-            msg["accuracy"] = await self.loglikelihood(prompt, msg.get("eval_continuation", ""))
+            msg["accuracy"] = await self.loglikelihood(msg["prompt"], msg.get("eval_continuation", ""))
         elif rt == "loglikelihood_rolling":
             msg["response"] = None
-            prompt = self.template_engine.render_prompt(messages, add_generation_prompt=False)
-            msg["accuracy"] = await self.rolling_loglikelihood(prompt)
+            msg["accuracy"] = await self.rolling_loglikelihood(msg["prompt"])
         else:
             raise RuntimeError(f"unknown request type: {rt}")
 
-    async def generate(self, messages: List[Dict[str, str]], gen_kwargs: Dict[str, Any]) -> str:
+    async def generate(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
         assert self.session is not None
         payload = {
             "model": os.environ.get("MODEL_NAME", "Qwen3-32B"),
-            "messages": messages,
+            "prompt": prompt,
             "max_tokens": int(gen_kwargs.get("max_gen_toks", 256) or 256),
             "temperature": float(gen_kwargs.get("temperature", 0.0) or 0.0),
             "top_p": float(gen_kwargs.get("top_p", 1.0) or 1.0),
             "top_k": int(gen_kwargs.get("top_k", -1) or -1),
             "stop": gen_kwargs.get("until") or [],
         }
-        async with self.session.post(f"{self.inference_url}/v1/chat/completions", json=payload) as resp:
+        async with self.session.post(f"{self.inference_url}/v1/completions", json=payload) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"generate failed: {resp.status} {await resp.text()}")
             data = await resp.json()
-            return data["choices"][0]["message"]["content"]
+            return data["choices"][0]["text"]
 
     async def echoed_logprobs(self, text: str) -> List[Optional[float]]:
         assert self.session is not None
