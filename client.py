@@ -48,8 +48,8 @@ SLA_RISK = {
 
 TYPE_RISK = {
     "loglikelihood": 1.0,
-    "loglikelihood_rolling": 1.5,
-    "generate_until": 2.5,
+    "loglikelihood_rolling": 1.2,
+    "generate_until": 1.5,
 }
 
 SAMPLING_RISK = {
@@ -167,9 +167,9 @@ class StrategyConfig:
     admission_inventory_cap: int
     execution_slots: int
     max_queue_backlog: int
-    total_risk_budget: float = 5.0
-    negative_reward_multiplier: float = 1.25
-    base_threshold: float = 0.12
+    total_risk_budget: float = 15.0
+    negative_reward_multiplier: float = 1.0
+    base_threshold: float = 0.05
     submit_buffer_s: float = 0.8
     endgame_margin_s: float = 3.0
     freeze_window_s: float = 2.5
@@ -670,7 +670,7 @@ class StrategyEngine:
         p_on = clamp01(p_on * math.exp(-self.config.gamma_queue * min(state.backend_queue_factor, 4.0)))
         p_miss = clamp01(p_miss + self.config.delta_queue * min(state.backend_queue_factor, 4.0))
         reward = float(overview.get("target_reward", 0.0) or 0.0)
-        penalty = 0.03 * risk_cost + 0.06 * state.queued_count + 0.10 * min(state.backend_queue_factor, 3.0) + 0.4 * state.recent_protocol_fail_rate
+        penalty = 0.01 * risk_cost + 0.02 * state.queued_count + 0.05 * min(state.backend_queue_factor, 3.0) + 0.4 * state.recent_protocol_fail_rate
         score = (reward * p_on - self.config.negative_reward_multiplier * reward * p_miss) / max(t_guard, 0.25)
         score -= penalty
         threshold = self._dynamic_threshold(state)
@@ -827,8 +827,8 @@ class ContestClient:
         self.template_engine = TemplateEngine(self.tokenizer)
         duration_s = runtime_cfg.get("duration_s")
         self.contest_duration_s = float(duration_s) if duration_s else None
-        execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "1"))))
-        queue_cap = int(os.environ.get("CLIENT_MAX_QUEUE_BACKLOG", str(max(1, self.max_inflight - execution_slots))))
+        execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "15"))))
+        queue_cap = int(os.environ.get("CLIENT_MAX_QUEUE_BACKLOG", "15"))
         backend_poll_interval = float(os.environ.get("CLIENT_BACKEND_POLL_INTERVAL", "0.5"))
         self.stats = OnlineStats()
         self.strategy = StrategyEngine(
@@ -1263,7 +1263,7 @@ def make_args() -> argparse.Namespace:
     parser.add_argument("--contestant-port", type=int, required=True)
     parser.add_argument("--token", type=str, required=True)
     parser.add_argument("--team-name", type=str, required=True)
-    parser.add_argument("--max-inflight", type=int, default=5)
+    parser.add_argument("--max-inflight", type=int, default=15)
     parser.add_argument("--query-interval", type=float, default=0.05)
     parser.add_argument("--http-timeout", type=float, default=60.0)
     return parser.parse_args()
