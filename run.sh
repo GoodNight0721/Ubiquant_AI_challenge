@@ -111,29 +111,6 @@ cleanup_gpu_workers() {
   done < <(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader,nounits 2>/dev/null || true)
 }
 
-wait_for_server_ready() {
-  python3.12 - "${CONTESTANT_PORT}" <<'PY'
-import sys
-import time
-import urllib.request
-
-port = int(sys.argv[1])
-url = f"http://127.0.0.1:{port}/v1/models"
-deadline = time.time() + 55.0
-last_error = None
-while time.time() < deadline:
-    try:
-        with urllib.request.urlopen(url, timeout=2.0) as resp:
-            if resp.status == 200:
-                sys.exit(0)
-    except Exception as exc:
-        last_error = exc
-    time.sleep(0.5)
-print(f"server did not become ready in time: {last_error}", file=sys.stderr)
-sys.exit(1)
-PY
-}
-
 cleanup() {
   local exit_code=$?
   [[ -n "${CLIENT_PID:-}" ]] && kill "${CLIENT_PID}" 2>/dev/null || true
@@ -165,7 +142,27 @@ python3.12 -m vllm.entrypoints.openai.api_server \
 SERVER_PID=$!
 echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
 
-wait_for_server_ready
+python3.12 - "${CONTESTANT_PORT}" <<'PY'
+import sys
+import time
+import urllib.error
+import urllib.request
+
+port = int(sys.argv[1])
+url = f"http://127.0.0.1:{port}/v1/models"
+deadline = time.time() + 55.0
+last_error = None
+while time.time() < deadline:
+    try:
+        with urllib.request.urlopen(url, timeout=2.0) as resp:
+            if resp.status == 200:
+                sys.exit(0)
+    except Exception as exc:
+        last_error = exc
+    time.sleep(0.5)
+print(f"server did not become ready in time: {last_error}", file=sys.stderr)
+sys.exit(1)
+PY
 
 python3.12 "${ROOT_DIR}/client.py" \
   --platform-url "${PLATFORM_URL}" \
@@ -179,4 +176,3 @@ CLIENT_PID=$!
 echo "${CLIENT_PID}" > "${CLIENT_PID_FILE}"
 
 wait -n "${SERVER_PID}" "${CLIENT_PID}"
-
