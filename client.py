@@ -1235,6 +1235,37 @@ class ContestClient:
             except (TypeError, ValueError):
                 return default
 
+        def safe_stop_list() -> List[str]:
+            value = gen_kwargs.get("until", [])
+            if value is None:
+                return []
+            if isinstance(value, str):
+                return [value] if value else []
+            if isinstance(value, (list, tuple)):
+                stops: List[str] = []
+                for item in value:
+                    if item is None:
+                        continue
+                    try:
+                        stop = str(item)
+                    except Exception:
+                        continue
+                    if stop:
+                        stops.append(stop)
+                return stops
+            return []
+
+        def strip_trailing_stop(text: str, stops: List[str]) -> str:
+            best_match: Optional[str] = None
+            for stop in stops:
+                if text.endswith(stop) and (best_match is None or len(stop) > len(best_match)):
+                    best_match = stop
+            if best_match is None:
+                return text
+            return text[: -len(best_match)]
+
+        stop = safe_stop_list()
+
         payload = {
             "model": os.environ.get("MODEL_NAME", "Qwen3-32B"),
             "prompt": prompt,
@@ -1245,13 +1276,14 @@ class ContestClient:
             "repetition_penalty": safe_float("repetition_penalty", 1.0),
             "frequency_penalty": safe_float("frequency_penalty", 0.0),
             "presence_penalty": safe_float("presence_penalty", 0.0),
-            "stop": gen_kwargs.get("until") or [],
+            "stop": stop,
         }
         async with self.session.post(f"{self.inference_url}/v1/completions", json=payload) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"generate failed: {resp.status} {await resp.text()}")
             data = await resp.json()
-            return data["choices"][0]["text"]
+            text = data["choices"][0]["text"]
+            return strip_trailing_stop(text, stop)
 
     async def echoed_logprobs(self, text: str) -> List[Optional[float]]:
         assert self.session is not None
