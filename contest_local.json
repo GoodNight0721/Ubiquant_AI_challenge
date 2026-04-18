@@ -1,0 +1,7 @@
+{
+  "platform_url": "http://127.0.0.1:8003",
+  "model_name": "Qwen3-32B",
+  "model_path": "/home/ajifang/Qwen3-32B",
+  "contestant_port": 9000,
+  "duration_s": 300
+}
