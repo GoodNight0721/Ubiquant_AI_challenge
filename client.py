@@ -118,6 +118,7 @@ class BucketStats:
     empty_response_count: int = 0
     ewma_latency_s: Optional[float] = None
     latencies: Deque[float] = field(default_factory=lambda: deque(maxlen=256))
+    recent_timeouts: Deque[bool] = field(default_factory=lambda: deque(maxlen=20))
 
     def update(
         self,
@@ -131,6 +132,7 @@ class BucketStats:
     ) -> None:
         self.count += 1
         self.latencies.append(float(latency_s))
+        self.recent_timeouts.append(bool(miss_timeout))
         alpha = 0.30
         if self.ewma_latency_s is None:
             self.ewma_latency_s = float(latency_s)
@@ -150,9 +152,16 @@ class BucketStats:
             self.empty_response_count += 1
 
     def rate(self, attr: str, default: float = 0.0) -> float:
+        if attr == "miss_timeout_count":
+            return self.recent_timeout_rate(default)
         if self.count <= 0:
             return default
         return getattr(self, attr) / self.count
+
+    def recent_timeout_rate(self, default: float = 0.0) -> float:
+        if not self.recent_timeouts:
+            return default
+        return sum(1.0 for timed_out in self.recent_timeouts if timed_out) / (len(self.recent_timeouts) + 5.0)
 
     def quantile(self, q: float) -> Optional[float]:
         if not self.latencies:
@@ -387,7 +396,7 @@ class StrategyEngine:
 
         _, global_stats = self.stats.get_pre([("global",)])
         protocol_fail_rate = global_stats.rate("protocol_failure_count", 0.0) if global_stats else 0.0
-        timeout_rate = global_stats.rate("miss_timeout_count", 0.0) if global_stats else 0.0
+        timeout_rate = global_stats.recent_timeout_rate(0.0) if global_stats else 0.0
         submit_fail_rate = 1.0 - global_stats.rate("submit_success_count", 1.0) if global_stats else 0.0
 
         elapsed = now - started_at
@@ -568,9 +577,11 @@ class StrategyEngine:
         threshold = self.config.base_threshold
         threshold += 0.06 * load
         threshold += 0.04 * min(state.backend_queue_factor, 3.0)
-        threshold += 0.4 * state.recent_timeout_rate
+        threshold += 0.4 * min(state.recent_timeout_rate, 0.25)
         threshold += 0.25 * state.recent_submit_fail_rate
         threshold += 0.25 * state.recent_protocol_fail_rate
+        if state.queued_count == 0 and state.executing_count < self.config.execution_slots:
+            threshold = min(threshold, self.config.base_threshold * 0.5)
         return threshold
 
     def _latency_multiplier(self, state: StrategyState) -> float:
@@ -597,9 +608,16 @@ class StrategyEngine:
             return True
         return self.reject_streaks.get(key, 0) >= self.config.probe_reject_threshold
 
+    def _recovery_mode(self, state: StrategyState) -> bool:
+        return state.queued_count == 0 and state.executing_count < self.config.execution_slots
+
+    def _half_open_override(self, state: StrategyState) -> bool:
+        return state.active_count <= 1 and state.backend_queue_factor <= 1.0
+
     def pre_ask_decision(self, overview: Dict[str, Any], state: StrategyState) -> Dict[str, Any]:
         primary_key = self._overview_keys(overview)[0]
-        if state.admission_frozen:
+        half_open_override = self._half_open_override(state)
+        if state.admission_frozen and not half_open_override:
             return {"accept": False, "reason": "admission_frozen"}
         if self.stop_taking_new_tasks(state):
             return {"accept": False, "reason": "stop_taking"}
@@ -632,11 +650,25 @@ class StrategyEngine:
         p_on = clamp01(p_on * math.exp(-self.config.gamma_queue * min(state.backend_queue_factor, 4.0)))
         p_miss = clamp01(p_miss + self.config.delta_queue * min(state.backend_queue_factor, 4.0))
         reward = float(overview.get("target_reward", 0.0) or 0.0)
-        penalty = 0.01 * risk_cost + 0.02 * state.queued_count + 0.05 * min(state.backend_queue_factor, 3.0) + 0.4 * state.recent_protocol_fail_rate
+        capped_protocol_fail_rate = min(state.recent_protocol_fail_rate, 0.25)
+        capped_timeout_rate = min(state.recent_timeout_rate, 0.25)
+        penalty = (
+            0.01 * risk_cost
+            + 0.02 * state.queued_count
+            + 0.05 * min(state.backend_queue_factor, 3.0)
+            + 0.4 * capped_protocol_fail_rate
+            + 0.1 * capped_timeout_rate
+        )
+        if self._recovery_mode(state):
+            penalty *= 0.35
         score = (reward * p_on - self.config.negative_reward_multiplier * reward * p_miss) / max(t_guard, 0.25)
         score -= penalty
         threshold = self._dynamic_threshold(state)
         accept = score >= threshold
+        half_open_applied = False
+        if not accept and half_open_override:
+            accept = True
+            half_open_applied = True
         probe = False
         if not accept and self._should_force_probe(primary_key, stats, state):
             probe = True
@@ -649,7 +681,7 @@ class StrategyEngine:
             self.reject_streaks[primary_key] += 1
         return {
             "accept": accept,
-            "reason": "probe" if probe else ("score_ok" if score >= threshold else "score_too_low"),
+            "reason": "half_open_override" if half_open_applied else ("probe" if probe else ("score_ok" if score >= threshold else "score_too_low")),
             "score": score,
             "threshold": threshold,
             "t_guard": t_guard,
@@ -740,7 +772,17 @@ class StrategyEngine:
         reward = float(overview.get("target_reward", 0.0) or 0.0)
         post_risk_cost = self._postask_risk_cost(overview, post_features)
         backend_cost = min(state.backend_queue_factor, 4.0) * TYPE_RISK.get(overview.get("eval_request_type", ""), 2.0)
-        penalty = 0.04 * post_risk_cost + 0.08 * state.queued_count + 0.10 * min(state.backend_queue_factor, 4.0) + 0.6 * state.recent_protocol_fail_rate
+        capped_protocol_fail_rate = min(state.recent_protocol_fail_rate, 0.25)
+        capped_timeout_rate = min(state.recent_timeout_rate, 0.25)
+        penalty = (
+            0.04 * post_risk_cost
+            + 0.08 * state.queued_count
+            + 0.10 * min(state.backend_queue_factor, 4.0)
+            + 0.6 * capped_protocol_fail_rate
+            + 0.15 * capped_timeout_rate
+        )
+        if self._recovery_mode(state):
+            penalty *= 0.35
         score = (reward * p_on - self.config.negative_reward_multiplier * reward * p_miss) / max(t_guard, 0.25)
         score -= penalty
 
@@ -760,7 +802,7 @@ class StrategyEngine:
             "p_miss_timeout": p_miss,
             "priority": priority,
             "risk_cost": post_risk_cost,
-            "freeze_admission": p_miss >= 0.25 or state.queued_count >= self.config.max_queue_backlog,
+            "freeze_admission": (not self._recovery_mode(state)) and (p_miss >= 0.25 or state.queued_count >= self.config.max_queue_backlog),
         }
 
     def queue_priority(self, record: TaskRecord, now: float, state: StrategyState) -> float:
