@@ -277,71 +277,6 @@ class TaskRecord:
     submit_result: Dict[str, Any] | None = None
 
 
-class TemplateEngine:
-    def __init__(self, tokenizer: Any):
-        self.tokenizer = tokenizer
-
-    def get_messages(self, overview: Dict[str, Any], task_msg: Dict[str, Any]) -> List[Dict[str, str]]:
-        req_type = str(task_msg.get("eval_request_type") or overview.get("eval_request_type") or "")
-        raw_prompt = task_msg.get("prompt", "")
-        target_sla = str(overview.get("target_sla", ""))
-        gen_kwargs = task_msg.get("eval_gen_kwargs") or {}
-        temperature = float(gen_kwargs.get("temperature", 0.0) or 0.0)
-
-        if "loglikelihood" in req_type:
-            return [
-                {"role": "system", "content": "You are a precise expert. Choose the correct option immediately. NO explanation."},
-                {"role": "user", "content": raw_prompt},
-            ]
-
-        if req_type == "generate_until" and target_sla in {"Supreme", "Glorious", "Stellar"}:
-            return [
-                {"role": "system", "content": "You are an exact answering system. Output ONLY the final answer. NO reasoning. NO <think> tags. NO extra words."},
-                {"role": "user", "content": raw_prompt},
-            ]
-
-        if req_type == "generate_until" and target_sla not in {"Supreme", "Glorious", "Stellar"} and temperature > 0.3:
-            return [
-                {"role": "system", "content": "You are a helpful, creative assistant. Provide a direct response. Do NOT use <think> tags."},
-                {"role": "user", "content": raw_prompt},
-            ]
-
-        if req_type == "generate_until" and target_sla in {"Diamond", "Platinum"} and temperature <= 0.3:
-            return [
-                {"role": "system", "content": "You are a concise mathematician. State exactly ONE core equation or key logical step, then provide the final answer."},
-                {"role": "user", "content": raw_prompt},
-            ]
-
-        if req_type == "generate_until" and target_sla in {"Gold", "Silver", "Bronze"} and temperature <= 0.3:
-            return [
-                {"role": "system", "content": "You are an elite logical solver. You MUST think step-by-step deeply before providing the final answer."},
-                {"role": "user", "content": raw_prompt},
-            ]
-
-        return [
-            {"role": "system", "content": "You are a helpful assistant. Provide a direct response."},
-            {"role": "user", "content": raw_prompt},
-        ]
-
-    def render_prompt(self, messages: List[Dict[str, str]], add_generation_prompt: bool = False) -> str:
-        if self.tokenizer is not None and hasattr(self.tokenizer, "apply_chat_template"):
-            try:
-                return self.tokenizer.apply_chat_template(
-                    messages,
-                    tokenize=False,
-                    add_generation_prompt=add_generation_prompt,
-                )
-            except Exception:
-                pass
-
-        parts: List[str] = []
-        for msg in messages:
-            parts.append(f"{msg.get('role', 'user').upper()}: {msg.get('content', '')}")
-        if add_generation_prompt:
-            parts.append("ASSISTANT:")
-        return "\n".join(parts)
-
-
 class BackendStateMonitor:
     METRIC_PATTERNS = {
         "running": [
@@ -852,11 +787,10 @@ class ContestClient:
         self.backend_monitor: Optional[BackendStateMonitor] = None
         model_path = os.environ.get("MODEL_PATH") or runtime_cfg.get("model_path")
         self.tokenizer = AutoTokenizer.from_pretrained(model_path) if model_path else None
-        self.template_engine = TemplateEngine(self.tokenizer)
         duration_s = runtime_cfg.get("duration_s")
         self.contest_duration_s = float(duration_s) if duration_s else None
-        execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "15"))))
-        queue_cap = int(os.environ.get("CLIENT_MAX_QUEUE_BACKLOG", "15"))
+        execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "2"))))
+        queue_cap = int(os.environ.get("CLIENT_MAX_QUEUE_BACKLOG", "2"))
         backend_poll_interval = float(os.environ.get("CLIENT_BACKEND_POLL_INTERVAL", "0.5"))
         self.stats = OnlineStats()
         self.strategy = StrategyEngine(
@@ -1107,8 +1041,13 @@ class ContestClient:
         record.state = "executing"
         record.start_exec_ts = time.time()
         try:
-            for msg in record.task.get("messages", []):
-                await self.process_message(msg)
+            results = await asyncio.gather(
+                *(self.process_message(msg) for msg in record.task.get("messages", [])),
+                return_exceptions=True,
+            )
+            first_error = next((result for result in results if isinstance(result, Exception)), None)
+            if first_error is not None:
+                raise first_error
             record.empty_response = self.is_empty_submission(record.task)
         except Exception as exc:
             logger.error("Task-level failure for %s: %s", record.task_id, exc)
@@ -1342,7 +1281,7 @@ def make_args() -> argparse.Namespace:
     parser.add_argument("--contestant-port", type=int, required=True)
     parser.add_argument("--token", type=str, required=True)
     parser.add_argument("--team-name", type=str, required=True)
-    parser.add_argument("--max-inflight", type=int, default=15)
+    parser.add_argument("--max-inflight", type=int, default=2)
     parser.add_argument("--query-interval", type=float, default=0.05)
     parser.add_argument("--http-timeout", type=float, default=60.0)
     return parser.parse_args()
