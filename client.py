@@ -25,13 +25,13 @@ logger = logging.getLogger("ContestClient")
 STOP = False
 
 DEFAULT_SLA_SECONDS = {
-    "Bronze": 10.0,
-    "Silver": 8.0,
-    "Gold": 6.0,
-    "Platinum": 4.0,
-    "Diamond": 2.0,
-    "Stellar": 1.5,
-    "Glorious": 0.8,
+    "Bronze": 15.0,
+    "Silver": 10.0,
+    "Gold": 8.0,
+    "Platinum": 6.0,
+    "Diamond": 4.0,
+    "Stellar": 2.5,
+    "Glorious": 1.5,
     "Supreme": 0.5,
 }
 
