@@ -925,6 +925,10 @@ class ContestClient:
                 overview = await self.query_task()
                 if overview is not None:
                     self.candidate_pool[str(overview["task_id"])] = (time.time(), overview)
+                    if len(self.candidate_pool) > 80:
+                        oldest = sorted(self.candidate_pool.items(), key=lambda item: item[1][0])
+                        for task_id, _ in oldest[: len(self.candidate_pool) - 50]:
+                            self.candidate_pool.pop(task_id, None)
             except Exception as exc:
                 logger.error("Radar error: %s", exc)
             await asyncio.sleep(0.031)
@@ -935,7 +939,7 @@ class ContestClient:
             try:
                 now = time.time()
                 for task_id, (ts, _) in list(self.candidate_pool.items()):
-                    if now - ts > 1.5:
+                    if now - ts > 2.0:
                         self.candidate_pool.pop(task_id, None)
 
                 if self.execution_sem.locked():
