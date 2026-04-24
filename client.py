@@ -208,7 +208,6 @@ class StrategyConfig:
     negative_reward_multiplier: float = 1.0
     base_threshold: float = 0.05
     submit_buffer_s: float = 0.8
-    endgame_margin_s: float = 3.0
     freeze_window_s: float = 2.5
     backend_poll_interval_s: float = 0.5
     backend_waiting_hard_cap_factor: float = 2.0
@@ -584,9 +583,6 @@ class StrategyEngine:
 
     def _recovery_mode(self, state: StrategyState) -> bool:
         return state.queued_count == 0 and state.executing_count < self.config.execution_slots
-
-    def _half_open_override(self, state: StrategyState) -> bool:
-        return state.active_count <= 1 and state.backend_queue_factor <= 1.0
 
     def pre_ask_decision(self, overview: Dict[str, Any], state: StrategyState) -> Dict[str, Any]:
         primary_key = self._overview_keys(overview)[0]
