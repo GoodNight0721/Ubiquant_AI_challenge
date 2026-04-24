@@ -2,22 +2,26 @@
 # -*- coding: utf-8 -*-
 
 """
-Realistic local mock platform for Ubiquant preliminary round.
+Realistic local mock platform for Ubiquant final-style bid simulation.
 
 Design goals:
 - Protocol shape aligned with official dev doc:
   /register -> /query -> /ask -> /submit
-- Initial timing / TTL / inflight / query limit aligned with FAQ
-- Reads task pool and scores locally
 - Supports all three request types:
   generate_until / loglikelihood / loglikelihood_rolling
-- Preliminary mode: no competition; ask succeeds if task still open and SLA matches
+- Supports preliminary mode:
+  ask succeeds only if sla == target_sla
+- Supports final bid mode:
+  ask.sla is treated as your bid;
+  competitors bid equal-or-faster SLA;
+  lowest SLA wins.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import random
 import threading
 import time
 from collections import defaultdict, deque
@@ -42,6 +46,7 @@ POOL_PATH_ENV = os.environ.get("POOL_PATH", "")
 
 MOCK_PORT = int(os.environ.get("MOCK_PORT", "8003"))
 MOCK_SEED = int(os.environ.get("MOCK_SEED", "42"))
+random.seed(MOCK_SEED)
 
 ALLOWED_TYPES_ENV = os.environ.get(
     "ALLOWED_TYPES",
@@ -57,7 +62,6 @@ MAX_INFLIGHT_PER_USER = int(os.environ.get("MAX_INFLIGHT_PER_USER", "64"))
 RELEASE_BATCH_SIZE = int(os.environ.get("RELEASE_BATCH_SIZE", "8"))
 RELEASE_INTERVAL_S = float(os.environ.get("RELEASE_INTERVAL_S", "1.0"))
 
-# If > 0, stop releasing new tasks after this many seconds.
 CONTEST_DURATION_S = float(os.environ.get("CONTEST_DURATION_S", "0"))
 
 
@@ -74,6 +78,37 @@ SLA_TTFT = {
     "Glorious": 0.8,
     "Supreme": 0.5,
 }
+
+
+# =========================================================
+# Final bid simulation config
+# =========================================================
+MOCK_BID_MODE = os.environ.get("MOCK_BID_MODE", "0") == "1"
+
+# Faster / more aggressive SLA has smaller index.
+SLA_ORDER = [
+    "Supreme",
+    "Glorious",
+    "Stellar",
+    "Diamond",
+    "Platinum",
+    "Gold",
+    "Silver",
+    "Bronze",
+]
+SLA_RANK = {x: i for i, x in enumerate(SLA_ORDER)}
+
+BID_NUM_COMPETITORS = int(os.environ.get("BID_NUM_COMPETITORS", "5"))
+BID_MAX_DOWN_SHIFT = int(os.environ.get("BID_MAX_DOWN_SHIFT", "4"))
+BID_TIE_RANDOM = os.environ.get("BID_TIE_RANDOM", "1") == "1"
+BID_AGGRESSIVENESS_MULT = float(os.environ.get("BID_AGGRESSIVENESS_MULT", "2.0"))
+
+# shift=0 means same as target_sla.
+# shift=1 means one level faster.
+BID_SHIFT_WEIGHTS_ENV = os.environ.get(
+    "BID_SHIFT_WEIGHTS",
+    "0:0.45,1:0.30,2:0.15,3:0.07,4:0.03",
+)
 
 
 # =========================================================
@@ -118,16 +153,14 @@ def load_json(path: Path) -> Any:
 
 
 def load_pool(path: Path) -> Dict[str, Dict[str, Any]]:
-    # 兼容 dict json / jsonl
     if path.suffix.lower() == ".jsonl":
         rows = load_jsonl(path)
         pool: Dict[str, Dict[str, Any]] = {}
         for row in rows:
             overview = row.get("overview", {})
             task_id = overview.get("task_id")
-            if task_id is None:
-                continue
-            pool[str(task_id)] = row
+            if task_id is not None:
+                pool[str(task_id)] = row
         return pool
 
     obj = load_json(path)
@@ -139,9 +172,8 @@ def load_pool(path: Path) -> Dict[str, Dict[str, Any]]:
         for row in obj:
             overview = row.get("overview", {})
             task_id = overview.get("task_id")
-            if task_id is None:
-                continue
-            pool[str(task_id)] = row
+            if task_id is not None:
+                pool[str(task_id)] = row
         return pool
 
     raise RuntimeError(f"Unsupported pool format: {path}")
@@ -154,9 +186,10 @@ def resolve_pool_path() -> Path:
         candidates.append(Path(POOL_PATH_ENV))
 
     candidates.extend([
+        SIM_DIR / "sim_task_pool_with_ref.jsonl",
         SIM_DIR / "sim_task_pool_with_ref.json",
-        SIM_DIR / "sim_task_pool.json",
         SIM_DIR / "sim_task_pool.jsonl",
+        SIM_DIR / "sim_task_pool.json",
     ])
 
     for p in candidates:
@@ -171,6 +204,119 @@ def resolve_pool_path() -> Path:
 
 def now() -> float:
     return time.time()
+
+
+def parse_shift_weights(s: str) -> Dict[int, float]:
+    out: Dict[int, float] = {}
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        k, v = part.split(":")
+        out[int(k.strip())] = float(v.strip())
+    if 0 not in out:
+        out[0] = 1.0
+    return out
+
+
+BID_SHIFT_WEIGHTS = parse_shift_weights(BID_SHIFT_WEIGHTS_ENV)
+
+
+def weighted_sample(items: List[int], weights: List[float]) -> int:
+    total = sum(weights)
+    if total <= 0:
+        return items[0]
+    x = random.random() * total
+    acc = 0.0
+    for item, w in zip(items, weights):
+        acc += w
+        if x <= acc:
+            return item
+    return items[-1]
+
+
+def sample_opponent_bid_sla(target_sla: str) -> str:
+    """
+    Opponent can only bid equal-or-faster than target_sla.
+    Example: target=Gold -> Gold / Platinum / Diamond / Stellar / Glorious / Supreme.
+    Never slower.
+    """
+    target_idx = SLA_RANK[target_sla]
+
+    # Slower target means competitors are more willing to bid aggressively.
+    aggressiveness = target_idx / max(len(SLA_ORDER) - 1, 1)
+
+    max_shift = min(BID_MAX_DOWN_SHIFT, target_idx)
+    shifts = list(range(0, max_shift + 1))
+
+    weights = []
+    for shift in shifts:
+        base_w = BID_SHIFT_WEIGHTS.get(shift, 0.0)
+        boost = (1.0 + BID_AGGRESSIVENESS_MULT * aggressiveness) ** shift
+        weights.append(base_w * boost)
+
+    chosen_shift = weighted_sample(shifts, weights)
+    opponent_idx = max(0, target_idx - chosen_shift)
+    return SLA_ORDER[opponent_idx]
+
+
+def bid_is_not_slower_than_target(bid_sla: str, target_sla: str) -> bool:
+    return SLA_RANK[bid_sla] <= SLA_RANK[target_sla]
+
+
+def simulate_bid_win(my_sla: str, target_sla: str) -> Dict[str, Any]:
+    if my_sla not in SLA_RANK:
+        return {
+            "win": False,
+            "reason": "unknown_sla",
+            "opponent_bids": [],
+            "best_sla": None,
+        }
+
+    if target_sla not in SLA_RANK:
+        return {
+            "win": False,
+            "reason": "unknown_target_sla",
+            "opponent_bids": [],
+            "best_sla": None,
+        }
+
+    if not bid_is_not_slower_than_target(my_sla, target_sla):
+        return {
+            "win": False,
+            "reason": "bid_slower_than_target",
+            "opponent_bids": [],
+            "best_sla": None,
+        }
+
+    opponent_bids = [
+        sample_opponent_bid_sla(target_sla)
+        for _ in range(BID_NUM_COMPETITORS)
+    ]
+
+    all_bids = opponent_bids + [my_sla]
+    best_rank = min(SLA_RANK[x] for x in all_bids)
+    best_sla = SLA_ORDER[best_rank]
+
+    my_rank = SLA_RANK[my_sla]
+
+    if my_rank < best_rank:
+        win = True
+    elif my_rank > best_rank:
+        win = False
+    else:
+        tied_count = sum(1 for x in all_bids if SLA_RANK[x] == best_rank)
+        if BID_TIE_RANDOM:
+            win = random.random() < (1.0 / tied_count)
+        else:
+            win = tied_count == 1
+
+    return {
+        "win": win,
+        "reason": "win" if win else "lost_bid",
+        "opponent_bids": opponent_bids,
+        "best_sla": best_sla,
+    }
 
 
 class SimpleRateLimiter:
@@ -224,14 +370,12 @@ class RealisticMockPlatform:
 
             local_eval = full_task.get("_local_eval", {})
 
-            # 兼容新旧两种 _local_eval 结构
             items = local_eval.get("items")
             if isinstance(items, list) and items:
                 item0 = items[0]
             else:
                 item0 = local_eval
 
-            # generate：题库 reference 在 item 里也算有效
             if req_type == "generate_until":
                 if (
                     "reference_answer" not in item0
@@ -239,7 +383,6 @@ class RealisticMockPlatform:
                 ):
                     continue
 
-            # loglikelihood：answer_index 在 item 里也算有效
             if req_type == "loglikelihood":
                 if (
                     "answer_index" not in item0
@@ -247,7 +390,6 @@ class RealisticMockPlatform:
                 ):
                     continue
 
-            # rolling：允许没有 model ref，evaluator 会走兼容逻辑
             self.task_pool[task_id] = full_task
             self.all_stream.append(ov)
 
@@ -269,6 +411,10 @@ class RealisticMockPlatform:
         self.tasks_accepted_by_user = defaultdict(int)
         self.correctness_sum_by_user = defaultdict(float)
         self.latency_sum_ms_by_user = defaultdict(float)
+
+        self.bid_lost_by_user = defaultdict(int)
+        self.bid_win_by_user = defaultdict(int)
+        self.bid_history: Dict[int, Dict[str, Any]] = {}
 
         self.query_cursor_by_user = defaultdict(int)
 
@@ -368,11 +514,46 @@ class RealisticMockPlatform:
             if task_id not in self.open_tasks:
                 return {"status": "closed"}
 
-            overview = self.open_tasks[task_id]
-            if sla != overview["target_sla"]:
-                return {"status": "rejected", "reason": "SLA must match target"}
+            overview = deepcopy(self.open_tasks[task_id])
+            original_target_sla = overview["target_sla"]
+
+            if MOCK_BID_MODE:
+                bid_result = simulate_bid_win(sla, original_target_sla)
+                self.bid_history[task_id] = {
+                    "my_sla": sla,
+                    "target_sla": original_target_sla,
+                    **bid_result,
+                }
+
+                if not bid_result["win"]:
+                    self.bid_lost_by_user[token] += 1
+                    self.open_tasks.pop(task_id, None)
+                    return {
+                        "status": "rejected",
+                        "reason": bid_result["reason"],
+                        "target_sla": original_target_sla,
+                        "my_sla": sla,
+                        "best_sla": bid_result["best_sla"],
+                        "opponent_bids": bid_result["opponent_bids"],
+                    }
+
+                self.bid_win_by_user[token] += 1
+
+                # After winning, scoring latency uses your bid SLA.
+                overview["original_target_sla"] = original_target_sla
+                overview["target_sla"] = sla
+                overview["bid_sla"] = sla
+                overview["bid_mode"] = True
+                overview["opponent_bids"] = bid_result["opponent_bids"]
+                overview["best_sla"] = bid_result["best_sla"]
+
+            else:
+                if sla != original_target_sla:
+                    return {"status": "rejected", "reason": "SLA must match target"}
 
             full_task = deepcopy(self.task_pool[task_id])
+            full_task["overview"].update(overview)
+
             self.task_owner[task_id] = token
             self.task_asked_at[task_id] = now()
             self.tasks_accepted_by_user[token] += 1
@@ -442,6 +623,9 @@ class RealisticMockPlatform:
                 "correctness": correctness,
                 "score_delta": score_delta,
                 "judge_status": status,
+                "target_sla": target_sla,
+                "original_target_sla": overview.get("original_target_sla"),
+                "bid_sla": overview.get("bid_sla"),
             }
 
     def leaderboard(self) -> Dict[str, Any]:
@@ -460,6 +644,8 @@ class RealisticMockPlatform:
                     "tasks_accepted": accepted,
                     "avg_correctness": avg_corr,
                     "avg_latency_ms": avg_lat,
+                    "bid_wins": self.bid_win_by_user[token],
+                    "bid_losses": self.bid_lost_by_user[token],
                 })
 
             rows.sort(key=lambda x: x["score"], reverse=True)
@@ -475,6 +661,7 @@ class RealisticMockPlatform:
                 "open_tasks": len(self.open_tasks),
                 "pending_release": len(self.pending_release),
                 "allowed_types": sorted(ALLOWED_TYPES),
+                "mock_bid_mode": MOCK_BID_MODE,
             }
 
 
@@ -491,7 +678,7 @@ TASK_POOL_RAW = load_pool(POOL_PATH)
 
 engine = RealisticMockPlatform(STREAM_ROWS, TASK_POOL_RAW)
 
-app = FastAPI(title="Realistic Ubiquant Preliminary Mock Platform")
+app = FastAPI(title="Realistic Ubiquant Mock Platform with Optional Bid Mode")
 
 
 @app.on_event("shutdown")
@@ -503,12 +690,19 @@ def on_shutdown():
 def root():
     return {
         "status": "ok",
-        "title": "Realistic Ubiquant Preliminary Mock Platform",
+        "title": "Realistic Ubiquant Mock Platform with Optional Bid Mode",
         "stream_path": str(STREAM_PATH),
         "pool_path": str(POOL_PATH),
         "allowed_types": sorted(ALLOWED_TYPES),
         "num_stream_rows_kept": len(engine.all_stream),
         "num_tasks_in_pool_kept": len(engine.task_pool),
+        "mock_bid_mode": MOCK_BID_MODE,
+        "bid_num_competitors": BID_NUM_COMPETITORS,
+        "bid_max_down_shift": BID_MAX_DOWN_SHIFT,
+        "bid_shift_weights": BID_SHIFT_WEIGHTS,
+        "bid_aggressiveness_mult": BID_AGGRESSIVENESS_MULT,
+        "bid_tie_random": BID_TIE_RANDOM,
+        "sla_order_fast_to_slow": SLA_ORDER,
     }
 
 
