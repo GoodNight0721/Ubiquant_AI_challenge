@@ -434,9 +434,6 @@ class StrategyEngine:
             backend_queue_factor=backend_queue_factor,
         )
 
-    def stop_taking_new_tasks(self, state: StrategyState) -> bool:
-        return False
-
     def _sampling_name(self, overview: Dict[str, Any]) -> str:
         return normalize_text(overview.get("eval_sampling_param", "") or "Deterministic") or "Deterministic"
 
@@ -575,18 +572,6 @@ class StrategyEngine:
         on_rate = (1.0 - weight) * prior_on + weight * stats.rate("on_sla_count", prior_on)
         miss_rate = (1.0 - weight) * prior_miss + weight * stats.rate("miss_timeout_count", prior_miss)
         return clamp01(on_rate), clamp01(miss_rate), stats.quantile(0.75)
-
-    def _dynamic_threshold(self, state: StrategyState) -> float:
-        load = state.active_count / max(1, self.config.admission_inventory_cap)
-        threshold = self.config.base_threshold
-        threshold += 0.06 * load
-        threshold += 0.04 * min(state.backend_queue_factor, 3.0)
-        threshold += 0.4 * min(state.recent_timeout_rate, 0.25)
-        threshold += 0.25 * state.recent_submit_fail_rate
-        threshold += 0.25 * state.recent_protocol_fail_rate
-        if state.queued_count == 0 and state.executing_count < self.config.execution_slots:
-            threshold = min(threshold, self.config.base_threshold * 0.5)
-        return threshold
 
     def _latency_multiplier(self, state: StrategyState) -> float:
         kv_excess = max(0.0, state.backend_kv_cache_usage - 0.7)
@@ -818,10 +803,6 @@ class ContestClient:
         self.bidder_task: asyncio.Task | None = None
         self.started_at = time.time()
         self.admission_frozen_until = 0.0
-
-    def current_query_interval(self) -> float:
-        interval = self.base_query_interval * (self.skip_backoff_factor ** self.skip_streak)
-        return min(self.max_query_interval, interval)
 
     async def start(self):
         connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=60)
