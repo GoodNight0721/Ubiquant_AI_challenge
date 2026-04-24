@@ -921,6 +921,7 @@ class ContestClient:
     async def radar_loop(self):
         logger.info("Task Radar entering loop.")
         while not STOP:
+            start_time = time.time()
             try:
                 overview = await self.query_task()
                 if overview is not None:
@@ -931,7 +932,10 @@ class ContestClient:
                             self.candidate_pool.pop(task_id, None)
             except Exception as exc:
                 logger.error("Radar error: %s", exc)
-            await asyncio.sleep(0.031)
+            elapsed = time.time() - start_time
+            sleep_time = max(0.0, 0.03125 - elapsed)
+            if sleep_time > 0:
+                await asyncio.sleep(sleep_time)
 
     async def bidder_loop(self):
         logger.info("Task Bidder entering loop.")
