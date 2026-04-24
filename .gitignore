@@ -82,3 +82,11 @@ sim_benchmark*/sim_stream.jsonl
 *.key
 id_rsa*
 id_dsa*
+
+# Historical local variants
+client.py.bak
+client_v*.py
+client_*.py
+run_v*.sh
+run_*.sh
+setup_*.sh
