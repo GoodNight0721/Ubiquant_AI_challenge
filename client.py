@@ -187,6 +187,13 @@ class OnlineStats:
     def __init__(self):
         self.pre: Dict[Tuple[Any, ...], BucketStats] = defaultdict(BucketStats)
         self.post: Dict[Tuple[Any, ...], BucketStats] = defaultdict(BucketStats)
+        self.recent_bids: Deque[bool] = deque(maxlen=100)
+
+    @property
+    def win_rate(self) -> float:
+        if not self.recent_bids:
+            return 1.0
+        return max(0.05, sum(1.0 for won in self.recent_bids if won) / len(self.recent_bids))
 
     def _pick(
         self, store: Dict[Tuple[Any, ...], BucketStats], keys: List[Tuple[Any, ...]]
@@ -286,6 +293,8 @@ class TaskRecord:
     post_risk_cost: float = 0.0
     query_ts: float = 0.0
     ask_ts: float = 0.0
+    lookahead_triggered: bool = False
+    bid_sent_at: float = 0.0
     start_exec_ts: Optional[float] = None
     submit_ts: Optional[float] = None
     state: str = "asked"
@@ -580,11 +589,16 @@ class StrategyEngine:
     def _recovery_mode(self, state: StrategyState) -> bool:
         return state.queued_count == 0 and state.executing_count < self.config.execution_slots
 
-    def pre_ask_decision(self, overview: Dict[str, Any], state: StrategyState) -> Dict[str, Any]:
+    def pre_ask_decision(
+        self,
+        overview: Dict[str, Any],
+        state: StrategyState,
+        inventory_cap: Optional[int] = None,
+    ) -> Dict[str, Any]:
         primary_key = self._overview_keys(overview)[0]
         if state.admission_frozen:
             return {"accept": False, "reason": "admission_frozen"}
-        if state.active_count >= self.config.admission_inventory_cap:
+        if state.active_count >= (inventory_cap or self.config.admission_inventory_cap):
             return {"accept": False, "reason": "inventory_full"}
 
         whitelist_ok, whitelist_reason = self._type_whitelist(overview, state)
@@ -798,6 +812,8 @@ class ContestClient:
         self.execution_sem = asyncio.Semaphore(execution_slots)
         self.records: Dict[int, TaskRecord] = {}
         self.candidate_pool: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        self.execution_buffer: List[int] = []
+        self.bidding_pool: set[str] = set()
         self.background: set[asyncio.Task] = set()
         self.radar_task: asyncio.Task | None = None
         self.bidder_task: asyncio.Task | None = None
@@ -941,87 +957,159 @@ class ContestClient:
                     if now - ts > 2.0:
                         self.candidate_pool.pop(task_id, None)
 
+                await self.dispatch_execution_buffer()
                 if self.execution_sem.locked():
                     await asyncio.sleep(0.05)
                     continue
 
                 state = self.current_state()
-                best_key = None
-                best_ts = None
-                best_overview = None
-                best_decision = None
-                best_score = None
-                for task_id, (ts, overview) in list(self.candidate_pool.items()):
-                    decision = self.strategy.pre_ask_decision(overview, state)
-                    if not decision.get("accept"):
-                        continue
-                    score = float(decision["score"])
-                    if best_score is None or score > best_score:
-                        best_key = task_id
-                        best_ts = ts
-                        best_overview = overview
-                        best_decision = decision
-                        best_score = score
-
-                if best_key is None or best_ts is None or best_overview is None or best_decision is None:
+                virtual_slots = self.release_virtual_slots(now)
+                executing_count = sum(1 for record in self.records.values() if record.state == "executing")
+                final_available = self.max_inflight - executing_count + virtual_slots - len(self.bidding_pool)
+                if final_available <= 0:
                     await asyncio.sleep(0.05)
                     continue
 
-                self.candidate_pool.pop(best_key, None)
-                best_overview["target_sla"] = best_decision["bid_sla"]
-                task_payload = await self.ask_task(best_overview)
-                if task_payload is None:
-                    await asyncio.sleep(0.01)
+                win_rate = self.stats.win_rate
+                if len(self.execution_buffer) > self.max_inflight * 1.5:
+                    win_rate = 1.0
+                bid_count = min(math.ceil(final_available / win_rate), final_available + 1)
+                inventory_cap = self.max_inflight + virtual_slots
+                scored: List[Tuple[float, str, float, Dict[str, Any], Dict[str, Any]]] = []
+                for task_id, (ts, overview) in list(self.candidate_pool.items()):
+                    decision = self.strategy.pre_ask_decision(overview, state, inventory_cap=inventory_cap)
+                    if not decision.get("accept"):
+                        continue
+                    score = float(decision["score"])
+                    scored.append((score, task_id, ts, overview, decision))
+
+                if not scored:
+                    await asyncio.sleep(0.05)
                     continue
 
-                record = TaskRecord(
-                    task_id=int(best_overview["task_id"]),
-                    overview=best_overview,
-                    task=task_payload,
-                    pre_key=best_decision["pre_key"],
-                    pre_score=float(best_decision["score"]),
-                    pre_t_guard=float(best_decision["t_guard"]),
-                    pre_p_on_sla=float(best_decision["p_on_sla"]),
-                    pre_p_miss_timeout=float(best_decision["p_miss_timeout"]),
-                    pre_risk_cost=float(best_decision["risk_cost"]),
-                    query_ts=best_ts,
-                    ask_ts=time.time(),
-                    state="asked",
-                )
-                self.records[record.task_id] = record
-                post = self.strategy.post_ask_reprice(record, self.current_state())
-                record.post_key = post["post_key"]
-                record.post_score = float(post["score"])
-                record.post_t_guard = float(post["t_guard"])
-                record.post_p_on_sla = float(post["p_on_sla"])
-                record.post_p_miss_timeout = float(post["p_miss_timeout"])
-                record.post_priority = float(post["priority"])
-                record.post_risk_cost = float(post["risk_cost"])
-                record.state = "executing"
-                if post["freeze_admission"]:
-                    self.admission_frozen_until = max(
-                        self.admission_frozen_until,
-                        time.time() + self.strategy.config.freeze_window_s,
-                    )
-                await self.execution_sem.acquire()
-                task = asyncio.create_task(self.handle_task(record))
-                self.background.add(task)
-                task.add_done_callback(self.background.discard)
-                logger.info(
-                    "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f backend_q=%.2f",
-                    record.task_id,
-                    best_overview.get("eval_request_type"),
-                    best_decision["bid_sla"],
-                    record.pre_score,
-                    record.post_score,
-                    len(self.candidate_pool),
-                    record.post_risk_cost,
-                    self.current_state().backend_queue_factor,
-                )
+                scored.sort(key=lambda item: item[0], reverse=True)
+                for _, task_id, ts, overview, decision in scored[:bid_count]:
+                    self.candidate_pool.pop(task_id, None)
+                    self.bidding_pool.add(task_id)
+                    bid_task = asyncio.create_task(self.bid_and_buffer(task_id, ts, overview, decision))
+                    self.background.add(bid_task)
+                    bid_task.add_done_callback(self.background.discard)
             except Exception as exc:
                 logger.error("Bidder error: %s", exc)
                 await asyncio.sleep(0.05)
             await asyncio.sleep(0.01)
+
+    def release_virtual_slots(self, now: float) -> int:
+        virtual_slots = 0
+        for record in self.records.values():
+            if record.state != "executing" or record.lookahead_triggered or record.start_exec_ts is None:
+                continue
+            t_guard = max(record.post_t_guard or record.pre_t_guard, 0.25)
+            t_remain = t_guard - (now - record.start_exec_ts)
+            t_trigger = min(0.8, t_guard * 0.4)
+            if t_remain <= t_trigger:
+                record.lookahead_triggered = True
+                virtual_slots += 1
+        return virtual_slots
+
+    def margin_pair(self, record: TaskRecord, now: Optional[float] = None) -> Tuple[float, float]:
+        now = time.time() if now is None else now
+        t_guard = max(record.post_t_guard or record.pre_t_guard, 0.25)
+        bid_sent_at = record.bid_sent_at or record.ask_ts
+        sla_s = self.sla_seconds.get(record.overview.get("target_sla", "Bronze"), 15.0)
+        elapsed = now - bid_sent_at
+        return sla_s - elapsed - t_guard, 600.0 - elapsed - t_guard
+
+    def triage_priority(self, record: TaskRecord, now: float) -> Tuple[int, float]:
+        sla_margin, rep_margin = self.margin_pair(record, now)
+        if rep_margin < 30.0:
+            return (0, rep_margin)
+        if sla_margin > 0.0:
+            return (1, sla_margin)
+        return (2, record.bid_sent_at or record.ask_ts)
+
+    async def dispatch_execution_buffer(self) -> None:
+        while self.execution_buffer and not self.execution_sem.locked():
+            now = time.time()
+            self.execution_buffer = [
+                task_id
+                for task_id in self.execution_buffer
+                if self.records.get(task_id) is not None and self.records[task_id].state == "queued"
+            ]
+            if not self.execution_buffer:
+                return
+            self.execution_buffer.sort(key=lambda task_id: self.triage_priority(self.records[task_id], now))
+            task_id = self.execution_buffer.pop(0)
+            record = self.records.get(task_id)
+            if record is None or record.state != "queued":
+                continue
+            await self.execution_sem.acquire()
+            task = asyncio.create_task(self.handle_task(record))
+            self.background.add(task)
+            task.add_done_callback(self.background.discard)
+
+    async def bid_and_buffer(
+        self,
+        task_id: str,
+        query_ts: float,
+        overview: Dict[str, Any],
+        decision: Dict[str, Any],
+    ) -> None:
+        bid_sent_at = time.time()
+        bid_recorded = False
+        try:
+            overview["target_sla"] = decision["bid_sla"]
+            task_payload = await self.ask_task(overview)
+            self.stats.recent_bids.append(task_payload is not None)
+            bid_recorded = True
+            if task_payload is None:
+                return
+
+            record = TaskRecord(
+                task_id=int(overview["task_id"]),
+                overview=overview,
+                task=task_payload,
+                pre_key=decision["pre_key"],
+                pre_score=float(decision["score"]),
+                pre_t_guard=float(decision["t_guard"]),
+                pre_p_on_sla=float(decision["p_on_sla"]),
+                pre_p_miss_timeout=float(decision["p_miss_timeout"]),
+                pre_risk_cost=float(decision["risk_cost"]),
+                query_ts=query_ts,
+                ask_ts=time.time(),
+                bid_sent_at=bid_sent_at,
+                state="queued",
+            )
+            self.records[record.task_id] = record
+            post = self.strategy.post_ask_reprice(record, self.current_state())
+            record.post_key = post["post_key"]
+            record.post_score = float(post["score"])
+            record.post_t_guard = float(post["t_guard"])
+            record.post_p_on_sla = float(post["p_on_sla"])
+            record.post_p_miss_timeout = float(post["p_miss_timeout"])
+            record.post_priority = float(post["priority"])
+            record.post_risk_cost = float(post["risk_cost"])
+            self.execution_buffer.append(record.task_id)
+            sla_margin, _ = self.margin_pair(record)
+            logger.info(
+                "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f backend_q=%.2f sla_margin=%.3f",
+                record.task_id,
+                overview.get("eval_request_type"),
+                decision["bid_sla"],
+                record.pre_score,
+                record.post_score,
+                len(self.execution_buffer),
+                record.post_risk_cost,
+                self.current_state().backend_queue_factor,
+                sla_margin,
+            )
+            await self.dispatch_execution_buffer()
+        except Exception as exc:
+            if not bid_recorded:
+                self.stats.recent_bids.append(False)
+            logger.error("Bid error for task %s: %s", task_id, exc)
+        finally:
+            self.bidding_pool.discard(task_id)
 
     async def handle_task(self, record: TaskRecord):
         record.state = "executing"
@@ -1047,11 +1135,13 @@ class ContestClient:
                 record.submit_result = await self.submit_task(record.task)
                 record.submit_success = True
                 record.state = "submitted"
+                sla_margin, _ = self.margin_pair(record, record.submit_ts)
                 logger.info(
-                    "[SUBMIT] task=%s judge=%s latency_ms=%s",
+                    "[SUBMIT] task=%s judge=%s latency_ms=%s sla_margin=%.3f",
                     record.task_id,
                     record.submit_result.get("judge_status"),
                     record.submit_result.get("latency_ms"),
+                    sla_margin,
                 )
             except Exception as exc:
                 record.submit_success = False
