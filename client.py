@@ -504,10 +504,10 @@ class StrategyEngine:
         reward = float(overview.get("target_reward", 1.0) or 1.0)
         sampling = self._sampling_name(overview)
         base = {
-            "loglikelihood": 1.0,
-            "loglikelihood_rolling": 2.2,
-            "generate_until": 3.2,
-        }.get(req_type, 2.5)
+            "loglikelihood": 0.5,
+            "loglikelihood_rolling": 1.0,
+            "generate_until": 1.5,
+        }.get(req_type, 1.5)
         reward_scale = max(0.8, math.sqrt(max(reward, 0.1) / 2.2))
         sampling_scale = 1.0
         if req_type == "generate_until":
@@ -761,7 +761,7 @@ class StrategyEngine:
             "p_miss_timeout": p_miss,
             "priority": priority,
             "risk_cost": post_risk_cost,
-            "freeze_admission": (not self._recovery_mode(state)) and p_miss >= 0.25,
+            "freeze_admission": False,
         }
 
     def queue_priority(self, record: TaskRecord, now: float, state: StrategyState) -> float:
