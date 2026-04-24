@@ -1,391 +1,461 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+"""
+Build local references for sim_task_pool.jsonl using local Qwen3-32B via vLLM.
+
+Outputs a jsonl pool with _local_eval references:
+- generate_until:
+    item["model_reference_answer"]
+- loglikelihood:
+    item["model_reference_argmax_index"]
+    item["model_reference_logprobs"]
+- loglikelihood_rolling:
+    item["model_reference_rolling_logprob"]
+    item["model_reference_token_count"]
+
+Recommended:
+python3 build_references_local.py \
+  --input sim_benchmark/sim_task_pool.jsonl \
+  --output sim_benchmark/sim_task_pool_with_ref.jsonl \
+  --model-path /models/preset/Qwen/Qwen3-32B/v1.0 \
+  --start-vllm
+"""
+
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-import torch
-from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-
-# =========================================================
-# Default paths for your current machine
-# =========================================================
-BASE_DIR = Path("/home/ajifang/PyCharmMiscProject/PythonProject")
-DEFAULT_TASK_POOL = BASE_DIR / "sim_benchmark" / "sim_task_pool.json"
-DEFAULT_OUTPUT = BASE_DIR / "sim_benchmark" / "sim_task_pool_with_ref.json"
-DEFAULT_MODEL_PATH = os.environ.get("MODEL_PATH", "/home/ajifang/Qwen3-32B")
+import httpx
+from transformers import AutoTokenizer
 
 
-# =========================================================
-# IO helpers
-# =========================================================
-def load_json(path: Path) -> Dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+def load_jsonl(path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
 
 
-def save_json(path: Path, obj: Any) -> None:
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False, indent=2)
-    tmp_path.replace(path)
+def save_jsonl_atomic(path: Path, rows: List[Dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    tmp.replace(path)
 
 
-def normalize_text(text: Optional[str]) -> str:
-    if text is None:
-        return ""
-    return " ".join(str(text).strip().split())
+def get_task_id(row: Dict[str, Any]) -> Optional[int]:
+    try:
+        return int(row.get("overview", {}).get("task_id"))
+    except Exception:
+        return None
 
 
-# =========================================================
-# Reference model
-# =========================================================
-class ReferenceModel:
-    def __init__(self, model_path: str, dtype: str = "bfloat16"):
+def merge_resume_rows(input_rows: List[Dict[str, Any]], output_path: Path) -> List[Dict[str, Any]]:
+    if not output_path.exists():
+        return input_rows
+
+    done_rows = load_jsonl(output_path)
+    done_by_id = {}
+    for r in done_rows:
+        tid = get_task_id(r)
+        if tid is not None:
+            done_by_id[tid] = r
+
+    merged = []
+    for r in input_rows:
+        tid = get_task_id(r)
+        if tid is not None and tid in done_by_id:
+            merged.append(done_by_id[tid])
+        else:
+            merged.append(r)
+    print(f"[resume] loaded {len(done_by_id)} referenced tasks from {output_path}")
+    return merged
+
+
+def ensure_local_eval_items(row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    messages = row.get("messages", [])
+    local_eval = row.setdefault("_local_eval", {})
+    items = local_eval.get("items")
+
+    if not isinstance(items, list):
+        # Preserve old single-object metadata if present.
+        old = {k: v for k, v in local_eval.items() if k != "items"}
+        items = []
+        for _ in messages:
+            items.append(dict(old))
+        local_eval["items"] = items
+
+    while len(items) < len(messages):
+        items.append({})
+
+    return items
+
+
+def is_done(row: Dict[str, Any]) -> bool:
+    overview = row.get("overview", {})
+    req_type = overview.get("eval_request_type")
+    messages = row.get("messages", [])
+    items = row.get("_local_eval", {}).get("items", [])
+
+    if not messages or not isinstance(items, list) or len(items) < len(messages):
+        return False
+
+    if req_type == "generate_until":
+        return all(
+            "model_reference_answer" in items[i]
+            for i in range(len(messages))
+        )
+
+    if req_type == "loglikelihood":
+        item0 = items[0] if items else {}
+        return (
+            "model_reference_argmax_index" in item0
+            and "model_reference_logprobs" in item0
+        )
+
+    if req_type == "loglikelihood_rolling":
+        return all(
+            "model_reference_rolling_logprob" in items[i]
+            and "model_reference_token_count" in items[i]
+            for i in range(len(messages))
+        )
+
+    return True
+
+
+class VLLMReferenceBuilder:
+    def __init__(
+        self,
+        model_path: str,
+        base_url: str,
+        model_name: str,
+        timeout_s: float,
+        rolling_max_len: int,
+        rolling_stride: int,
+    ):
         self.model_path = model_path
-        self.dtype = self._parse_dtype(dtype)
+        self.base_url = base_url.rstrip("/")
+        self.model_name = model_name
+        self.client = httpx.Client(timeout=timeout_s)
+        self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        self.rolling_max_len = rolling_max_len
+        self.rolling_stride = rolling_stride
 
-        print(f"[model] loading tokenizer from {model_path}")
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path,
-            trust_remote_code=False,
-            local_files_only=True,
-        )
-        if self.tokenizer.pad_token_id is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
+    def close(self):
+        self.client.close()
 
-        print(f"[model] loading model from {model_path}")
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_path,
-            torch_dtype=self.dtype,
-            device_map="auto",
-            trust_remote_code=False,
-            local_files_only=True,
-        )
-        self.model.eval()
+    def wait_ready(self, timeout_s: float = 600.0):
+        start = time.time()
+        url = f"{self.base_url}/v1/models"
+        while time.time() - start < timeout_s:
+            try:
+                r = self.client.get(url)
+                if r.status_code == 200:
+                    print("[vllm] ready")
+                    return
+            except Exception:
+                pass
+            time.sleep(1)
+        raise RuntimeError(f"vLLM not ready after {timeout_s}s: {url}")
 
-        try:
-            self.device = next(self.model.parameters()).device
-        except StopIteration:
-            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    def encode(self, text: str) -> List[int]:
+        return self.tokenizer.encode(text or "", add_special_tokens=False)
 
-        print(f"[model] ready on device={self.device}, dtype={self.dtype}")
+    def decode(self, ids: List[int]) -> str:
+        return self.tokenizer.decode(ids)
 
-    @staticmethod
-    def _parse_dtype(dtype: str):
-        table = {
-            "float16": torch.float16,
-            "fp16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "bf16": torch.bfloat16,
-            "float32": torch.float32,
-            "fp32": torch.float32,
+    def completion(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
+        stop = gen_kwargs.get("until", [])
+        if stop is None:
+            stop = []
+        if isinstance(stop, str):
+            stop = [stop]
+
+        payload = {
+            "model": self.model_name,
+            "prompt": prompt,
+            "max_tokens": int(gen_kwargs.get("max_gen_toks", 256) or 256),
+            "temperature": float(gen_kwargs.get("temperature", 0.0) or 0.0),
+            "top_p": float(gen_kwargs.get("top_p", 1.0) or 1.0),
+            "top_k": int(gen_kwargs.get("top_k", -1) if gen_kwargs.get("top_k", -1) is not None else -1),
+            "repetition_penalty": float(gen_kwargs.get("repetition_penalty", 1.0) or 1.0),
+            "frequency_penalty": float(gen_kwargs.get("frequency_penalty", 0.0) or 0.0),
+            "presence_penalty": float(gen_kwargs.get("presence_penalty", 0.0) or 0.0),
+            "stop": stop,
         }
-        return table.get(dtype.lower(), torch.bfloat16)
 
-    def generate_until(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
-        max_new_tokens = int(gen_kwargs.get("max_gen_toks", 256) or 256)
-        temperature = float(gen_kwargs.get("temperature", 0.0) or 0.0)
-        top_p = float(gen_kwargs.get("top_p", 1.0) or 1.0)
-        top_k = gen_kwargs.get("top_k", None)
-        repetition_penalty = float(gen_kwargs.get("repetition_penalty", 1.0) or 1.0)
-        stop_list = gen_kwargs.get("until", []) or []
+        r = self.client.post(f"{self.base_url}/v1/completions", json=payload)
+        if r.status_code != 200:
+            raise RuntimeError(f"completion failed {r.status_code}: {r.text[:500]}")
 
-        encoded = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
-        encoded = {k: v.to(self.device) for k, v in encoded.items()}
+        text = r.json()["choices"][0]["text"]
 
-        hf_kwargs: Dict[str, Any] = {
-            "max_new_tokens": max_new_tokens,
-            "do_sample": temperature > 0.0,
-            "temperature": max(temperature, 1e-5) if temperature > 0.0 else 1.0,
-            "top_p": top_p,
-            "pad_token_id": self.tokenizer.pad_token_id,
-            "eos_token_id": self.tokenizer.eos_token_id,
-        }
-        if top_k is not None:
-            hf_kwargs["top_k"] = int(top_k)
-        if repetition_penalty != 1.0:
-            hf_kwargs["repetition_penalty"] = repetition_penalty
-
-        with torch.inference_mode():
-            output = self.model.generate(**encoded, **hf_kwargs)
-
-        input_len = encoded["input_ids"].shape[1]
-        gen_tokens = output[0, input_len:]
-        text = self.tokenizer.decode(gen_tokens, skip_special_tokens=True)
-
-        # respect until
-        if stop_list:
-            stop_pos = None
-            for s in stop_list:
-                pos = text.find(s)
-                if pos >= 0 and (stop_pos is None or pos < stop_pos):
-                    stop_pos = pos
-            if stop_pos is not None:
-                text = text[:stop_pos]
-
+        # vLLM normally removes stop sequences. This is just a safety cleanup.
+        for s in sorted(stop, key=len, reverse=True):
+            if s and text.endswith(s):
+                text = text[: -len(s)]
+                break
         return text
 
-    def score_continuation(self, prompt: str, continuation: str) -> float:
-        prompt_ids = self.tokenizer(
-            prompt, return_tensors="pt", add_special_tokens=False
-        )["input_ids"]
-        cont_ids = self.tokenizer(
-            continuation, return_tensors="pt", add_special_tokens=False
-        )["input_ids"]
+    def echoed_logprobs(self, text: str) -> List[Optional[float]]:
+        payload = {
+            "model": self.model_name,
+            "prompt": text,
+            "max_tokens": 0,
+            "logprobs": 1,
+            "echo": True,
+        }
+        r = self.client.post(f"{self.base_url}/v1/completions", json=payload)
+        if r.status_code != 200:
+            raise RuntimeError(f"logprobs failed {r.status_code}: {r.text[:500]}")
 
-        if cont_ids.numel() == 0:
-            return 0.0
+        data = r.json()
+        return data["choices"][0]["logprobs"]["token_logprobs"]
 
-        input_ids = torch.cat([prompt_ids, cont_ids], dim=1).to(self.device)
+    def loglikelihood(self, prompt: str, continuation: str) -> float:
+        # This mirrors the common contest-client implementation.
+        # It is not perfect under BPE boundary merges, but consistent for local ref/client tests.
+        prompt_ids = self.encode(prompt)
+        full = (prompt or "") + (continuation or "")
+        lps = self.echoed_logprobs(full)
+        cont_lps = lps[len(prompt_ids):]
+        return float(sum(lp for lp in cont_lps if lp is not None and math.isfinite(lp)))
 
-        with torch.inference_mode():
-            outputs = self.model(input_ids=input_ids)
-            logits = outputs.logits[:, :-1, :]
-            targets = input_ids[:, 1:]
+    def rolling_loglikelihood(self, text: str) -> Tuple[float, int]:
+        ids = self.encode(text or "")
+        if not ids:
+            return 0.0, 0
 
-            prompt_len = prompt_ids.shape[1]
-            start = max(prompt_len - 1, 0)
-            end = input_ids.shape[1] - 1
+        total = 0.0
+        counted = 0
 
-            logits_slice = logits[:, start:end, :]
-            targets_slice = targets[:, start:end]
+        for target_start in range(0, len(ids), self.rolling_stride):
+            target_end = min(target_start + self.rolling_stride, len(ids))
+            context_start = max(0, target_end - self.rolling_max_len)
 
-            log_probs = torch.log_softmax(logits_slice, dim=-1)
-            token_log_probs = log_probs.gather(
-                -1, targets_slice.unsqueeze(-1)
-            ).squeeze(-1)
+            window_ids = ids[context_start:target_end]
+            window_text = self.decode(window_ids)
+            lps = self.echoed_logprobs(window_text)
 
-            return float(token_log_probs.sum().item())
+            take = target_end - target_start
+            tail = lps[-take:]
 
-    def score_rolling(self, text: str, max_length: int = 2048, stride: int = 512) -> Dict[str, Any]:
-        enc = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)
-        input_ids = enc["input_ids"][0]
-        seq_len = input_ids.shape[0]
+            for lp in tail:
+                if lp is not None and math.isfinite(lp):
+                    total += float(lp)
+                    counted += 1
 
-        if seq_len <= 1:
-            return {
-                "logprob": 0.0,
-                "token_count": int(seq_len),
-                "perplexity": 1.0,
-            }
-
-        total_logprob = 0.0
-        total_target_tokens = 0
-        prev_end = 0
-
-        for begin in range(0, seq_len, stride):
-            end = min(begin + max_length, seq_len)
-            trg_len = end - prev_end
-
-            chunk = input_ids[begin:end].unsqueeze(0).to(self.device)
-
-            with torch.inference_mode():
-                outputs = self.model(input_ids=chunk)
-                logits = outputs.logits[:, :-1, :]
-                labels = chunk[:, 1:]
-
-                log_probs = torch.log_softmax(logits, dim=-1)
-                token_lp = log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
-
-                valid_from = max(0, token_lp.shape[1] - trg_len)
-                valid_part = token_lp[:, valid_from:]
-
-                total_logprob += float(valid_part.sum().item())
-                total_target_tokens += int(valid_part.numel())
-
-            prev_end = end
-            if end == seq_len:
+            if target_end >= len(ids):
                 break
 
-        avg_nll = -total_logprob / max(total_target_tokens, 1)
-        ppl = math.exp(min(avg_nll, 50.0))
-
-        return {
-            "logprob": total_logprob,
-            "token_count": total_target_tokens,
-            "perplexity": ppl,
-        }
+        return float(total), int(counted)
 
 
-# =========================================================
-# Reference builders
-# =========================================================
-def build_generate_reference(task: Dict[str, Any], model: ReferenceModel) -> None:
-    local_eval = task.setdefault("_local_eval", {})
-    messages = task.get("messages", [])
+def start_vllm_server(args: argparse.Namespace) -> subprocess.Popen:
+    cmd = [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.openai.api_server",
+        "--model",
+        args.model_path,
+        "--served-model-name",
+        args.model_name,
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--tensor-parallel-size",
+        str(args.tensor_parallel_size),
+        "--gpu-memory-utilization",
+        str(args.gpu_memory_utilization),
+        "--max-model-len",
+        str(args.max_model_len),
+        "--disable-custom-all-reduce",
+        "--attention-backend",
+        args.attention_backend,
+        "--generation-config",
+        "vllm",
+    ]
 
-    outputs: List[str] = []
-    for msg in messages:
-        prompt = msg["prompt"]
-        gen_kwargs = msg.get("eval_gen_kwargs", {}) or {}
-        text = model.generate_until(prompt, gen_kwargs)
-        outputs.append(text)
+    print("[vllm] starting:")
+    print(" ".join(cmd))
 
-    if len(outputs) == 1:
-        local_eval["model_reference_answer"] = outputs[0]
-        local_eval["model_reference_answer_normalized"] = normalize_text(outputs[0])
-    else:
-        local_eval["model_reference_answer"] = outputs
-        local_eval["model_reference_answer_normalized"] = [
-            normalize_text(x) for x in outputs
-        ]
+    log_path = Path(args.vllm_log)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_f = log_path.open("w", encoding="utf-8")
 
-
-def build_loglikelihood_reference(task: Dict[str, Any], model: ReferenceModel) -> None:
-    local_eval = task.setdefault("_local_eval", {})
-    messages = task.get("messages", [])
-
-    logprobs: List[float] = []
-    for msg in messages:
-        prompt = msg["prompt"]
-        continuation = msg.get("eval_continuation", "") or ""
-        lp = model.score_continuation(prompt, continuation)
-        logprobs.append(lp)
-
-    local_eval["model_reference_logprobs"] = logprobs
-    if logprobs:
-        local_eval["model_reference_argmax_index"] = max(
-            range(len(logprobs)), key=lambda i: logprobs[i]
-        )
-    else:
-        local_eval["model_reference_argmax_index"] = None
+    proc = subprocess.Popen(
+        cmd,
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        preexec_fn=os.setsid,
+    )
+    return proc
 
 
-def build_rolling_reference(task: Dict[str, Any], model: ReferenceModel) -> None:
-    local_eval = task.setdefault("_local_eval", {})
-    messages = task.get("messages", [])
+def process_row(builder: VLLMReferenceBuilder, row: Dict[str, Any], overwrite: bool) -> bool:
+    overview = row.get("overview", {})
+    req_type = overview.get("eval_request_type")
+    messages = row.get("messages", [])
 
-    results = []
-    for msg in messages:
-        prompt = msg["prompt"]
-        r = model.score_rolling(prompt, max_length=2048, stride=512)
-        results.append(r)
+    if not messages:
+        return False
 
-    if len(results) == 1:
-        local_eval["model_reference_rolling_logprob"] = results[0]["logprob"]
-        local_eval["model_reference_token_count"] = results[0]["token_count"]
-        local_eval["model_reference_ppl"] = results[0]["perplexity"]
-    else:
-        local_eval["model_reference_rolling_logprob"] = [x["logprob"] for x in results]
-        local_eval["model_reference_token_count"] = [x["token_count"] for x in results]
-        local_eval["model_reference_ppl"] = [x["perplexity"] for x in results]
+    items = ensure_local_eval_items(row)
 
+    if not overwrite and is_done(row):
+        return False
 
-def task_already_done(task: Dict[str, Any], req_type: str) -> bool:
-    local_eval = task.get("_local_eval", {})
     if req_type == "generate_until":
-        return "model_reference_answer" in local_eval
+        for i, msg in enumerate(messages):
+            if not overwrite and "model_reference_answer" in items[i]:
+                continue
+            gen_kwargs = msg.get("eval_gen_kwargs") or {}
+            prompt = msg.get("prompt", "")
+            ref = builder.completion(prompt, gen_kwargs)
+            items[i]["model_reference_answer"] = ref
+            items[i]["model_reference_answer_len"] = len(ref)
+        return True
+
     if req_type == "loglikelihood":
-        return "model_reference_argmax_index" in local_eval
+        logps = []
+        for msg in messages:
+            prompt = msg.get("prompt", "")
+            continuation = msg.get("eval_continuation", "") or ""
+            logps.append(builder.loglikelihood(prompt, continuation))
+
+        argmax_idx = max(range(len(logps)), key=lambda j: logps[j])
+        items[0]["model_reference_argmax_index"] = int(argmax_idx)
+        items[0]["model_reference_logprobs"] = [float(x) for x in logps]
+
+        # Keep copies on each item for easier debugging.
+        for i in range(len(messages)):
+            items[i]["model_reference_argmax_index"] = int(argmax_idx)
+            items[i]["model_reference_logprobs"] = [float(x) for x in logps]
+        return True
+
     if req_type == "loglikelihood_rolling":
-        return "model_reference_rolling_logprob" in local_eval
+        for i, msg in enumerate(messages):
+            if (
+                not overwrite
+                and "model_reference_rolling_logprob" in items[i]
+                and "model_reference_token_count" in items[i]
+            ):
+                continue
+
+            prompt = msg.get("prompt", "")
+            total_lp, token_count = builder.rolling_loglikelihood(prompt)
+            items[i]["model_reference_rolling_logprob"] = float(total_lp)
+            items[i]["model_reference_token_count"] = int(token_count)
+        return True
+
     return False
 
 
-# =========================================================
-# Main
-# =========================================================
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--task-pool",
-        default=str(DEFAULT_TASK_POOL),
-        help="Path to sim_task_pool.json",
-    )
-    parser.add_argument(
-        "--output",
-        default=str(DEFAULT_OUTPUT),
-        help="Path to output task pool with references",
-    )
-    parser.add_argument(
-        "--model-path",
-        default=DEFAULT_MODEL_PATH,
-        help="Local Qwen3 model path",
-    )
-    parser.add_argument(
-        "--dtype",
-        default=os.environ.get("MODEL_DTYPE", "bfloat16"),
-    )
-    parser.add_argument(
-        "--types",
-        nargs="+",
-        default=["generate_until", "loglikelihood", "loglikelihood_rolling"],
-        choices=["generate_until", "loglikelihood", "loglikelihood_rolling"],
-    )
-    parser.add_argument("--limit", type=int, default=0)
-    parser.add_argument("--save-every", type=int, default=10)
-    parser.add_argument("--debug-first-n", type=int, default=5)
+    parser.add_argument("--input", default="sim_benchmark/sim_task_pool.jsonl")
+    parser.add_argument("--output", default="sim_benchmark/sim_task_pool_with_ref.jsonl")
+    parser.add_argument("--model-path", default="/models/preset/Qwen/Qwen3-32B/v1.0")
+    parser.add_argument("--model-name", default="Qwen3-32B")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=9000)
+    parser.add_argument("--base-url", default="http://127.0.0.1:9000")
+    parser.add_argument("--start-vllm", action="store_true")
+    parser.add_argument("--vllm-log", default="reference_vllm.log")
+    parser.add_argument("--tensor-parallel-size", type=int, default=4)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.55)
+    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--attention-backend", default="TRITON_ATTN")
+    parser.add_argument("--rolling-max-len", type=int, default=2048)
+    parser.add_argument("--rolling-stride", type=int, default=512)
+    parser.add_argument("--timeout-s", type=float, default=300.0)
+    parser.add_argument("--save-every", type=int, default=5)
+    parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
-    task_pool_path = Path(args.task_pool)
+    input_path = Path(args.input)
     output_path = Path(args.output)
 
-    if not task_pool_path.exists():
-        raise FileNotFoundError(f"task pool not found: {task_pool_path}")
+    rows = load_jsonl(input_path)
+    rows = merge_resume_rows(rows, output_path)
 
-    if output_path.exists():
-        print(f"[load] resume from existing output: {output_path}")
-        pool = load_json(output_path)
-    else:
-        print(f"[load] start from source task pool: {task_pool_path}")
-        pool = load_json(task_pool_path)
+    proc: Optional[subprocess.Popen] = None
 
-    model = ReferenceModel(args.model_path, dtype=args.dtype)
+    def cleanup():
+        if proc is not None and proc.poll() is None:
+            print("[vllm] stopping...")
+            with contextlib.suppress(Exception):
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
 
-    task_ids = list(pool.keys())
-    processed = 0
-    updated = 0
-    debug_count = 0
+    try:
+        if args.start_vllm:
+            proc = start_vllm_server(args)
 
-    for task_id in tqdm(task_ids, desc="building references"):
-        task = pool[task_id]
-        overview = task.get("overview", {})
-        req_type = overview.get("eval_request_type", "")
+        builder = VLLMReferenceBuilder(
+            model_path=args.model_path,
+            base_url=args.base_url,
+            model_name=args.model_name,
+            timeout_s=args.timeout_s,
+            rolling_max_len=args.rolling_max_len,
+            rolling_stride=args.rolling_stride,
+        )
+        builder.wait_ready()
 
-        if req_type not in args.types:
-            continue
+        changed_since_save = 0
+        processed = 0
+        skipped = 0
+        failed = 0
 
-        if task_already_done(task, req_type):
-            continue
+        for idx, row in enumerate(rows):
+            tid = get_task_id(row)
+            req_type = row.get("overview", {}).get("eval_request_type", "unknown")
 
-        if debug_count < args.debug_first_n:
-            print(f"[build] task_id={task_id} req_type={req_type}")
-            debug_count += 1
-
-        try:
-            if req_type == "generate_until":
-                build_generate_reference(task, model)
-            elif req_type == "loglikelihood":
-                build_loglikelihood_reference(task, model)
-            elif req_type == "loglikelihood_rolling":
-                build_rolling_reference(task, model)
-            else:
+            if not args.overwrite and is_done(row):
+                skipped += 1
                 continue
 
-            updated += 1
-            processed += 1
+            try:
+                changed = process_row(builder, row, args.overwrite)
+                if changed:
+                    processed += 1
+                    changed_since_save += 1
+                    print(f"[ok] {idx+1}/{len(rows)} task_id={tid} type={req_type}")
+                else:
+                    skipped += 1
 
-            if updated % args.save_every == 0:
-                save_json(output_path, pool)
+                if changed_since_save >= args.save_every:
+                    save_jsonl_atomic(output_path, rows)
+                    changed_since_save = 0
+                    print(f"[save] {output_path}")
 
-            if args.limit > 0 and processed >= args.limit:
-                break
+            except Exception as e:
+                failed += 1
+                print(f"[fail] {idx+1}/{len(rows)} task_id={tid} type={req_type}: {repr(e)}")
+                save_jsonl_atomic(output_path, rows)
 
-        except Exception as e:
-            print(f"[warn] task_id={task_id} req_type={req_type} failed: {e}")
+        save_jsonl_atomic(output_path, rows)
+        print(f"[done] processed={processed}, skipped={skipped}, failed={failed}, output={output_path}")
+        builder.close()
 
-    save_json(output_path, pool)
-    print(f"[done] wrote output to {output_path}")
-    print(f"[done] updated tasks: {updated}")
+    finally:
+        cleanup()
 
 
 if __name__ == "__main__":
