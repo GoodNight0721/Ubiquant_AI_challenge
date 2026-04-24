@@ -798,9 +798,10 @@ class ContestClient:
         self.strategy.sla_seconds = self.sla_seconds
         self.execution_sem = asyncio.Semaphore(execution_slots)
         self.records: Dict[int, TaskRecord] = {}
-        self.queue: List[int] = []
+        self.candidate_pool: Dict[str, Tuple[float, Dict[str, Any]]] = {}
         self.background: set[asyncio.Task] = set()
-        self.scheduler_task: asyncio.Task | None = None
+        self.radar_task: asyncio.Task | None = None
+        self.bidder_task: asyncio.Task | None = None
         self.started_at = time.time()
         self.admission_frozen_until = 0.0
 
@@ -821,7 +822,8 @@ class ContestClient:
             self.strategy.config.backend_poll_interval_s,
         )
         await self.backend_monitor.start()
-        self.scheduler_task = asyncio.create_task(self.scheduler_loop())
+        self.radar_task = asyncio.create_task(self.radar_loop())
+        self.bidder_task = asyncio.create_task(self.bidder_loop())
         logger.info(
             "System registered and inference ready. admission_cap=%s execution_slots=%s queue_cap=%s metrics=%s",
             self.strategy.config.admission_inventory_cap,
@@ -829,13 +831,14 @@ class ContestClient:
             self.strategy.config.max_queue_backlog,
             metrics_url,
         )
-        await self.dispatch_loop()
+        await asyncio.gather(self.radar_task, self.bidder_task)
 
     async def close(self):
-        if self.scheduler_task is not None:
-            self.scheduler_task.cancel()
-            with contextlib.suppress(Exception):
-                await self.scheduler_task
+        for task in (self.radar_task, self.bidder_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         if self.backend_monitor is not None:
             await self.backend_monitor.close()
         if self.background:
@@ -915,51 +918,69 @@ class ContestClient:
             except Exception:
                 return {"status": "ok", "raw": text}
 
-    async def dispatch_loop(self):
-        logger.info("Task Dispatcher entering loop.")
+    async def radar_loop(self):
+        logger.info("Task Radar entering loop.")
         while not STOP:
             try:
-                state = self.current_state()
                 overview = await self.query_task()
-                if overview is None:
-                    await asyncio.sleep(self.current_query_interval())
+                if overview is not None:
+                    self.candidate_pool[str(overview["task_id"])] = (time.time(), overview)
+            except Exception as exc:
+                logger.error("Radar error: %s", exc)
+            await asyncio.sleep(0.031)
+
+    async def bidder_loop(self):
+        logger.info("Task Bidder entering loop.")
+        while not STOP:
+            try:
+                now = time.time()
+                for task_id, (ts, _) in list(self.candidate_pool.items()):
+                    if now - ts > 1.5:
+                        self.candidate_pool.pop(task_id, None)
+
+                if self.execution_sem.locked():
+                    await asyncio.sleep(0.05)
                     continue
 
-                decision = self.strategy.pre_ask_decision(overview, state)
-                if not decision.get("accept"):
-                    self.skip_streak += 1
-                    logger.info(
-                        "[SKIP] task=%s type=%s sla=%s reason=%s backend_q=%.2f skip_streak=%s next_query_interval=%.3f",
-                        overview.get("task_id"),
-                        overview.get("eval_request_type"),
-                        overview.get("target_sla"),
-                        decision.get("reason"),
-                        state.backend_queue_factor,
-                        self.skip_streak,
-                        self.current_query_interval(),
-                    )
-                    await asyncio.sleep(self.current_query_interval())
+                state = self.current_state()
+                best_key = None
+                best_ts = None
+                best_overview = None
+                best_decision = None
+                best_score = None
+                for task_id, (ts, overview) in list(self.candidate_pool.items()):
+                    decision = self.strategy.pre_ask_decision(overview, state)
+                    if not decision.get("accept"):
+                        continue
+                    score = float(decision["score"])
+                    if best_score is None or score > best_score:
+                        best_key = task_id
+                        best_ts = ts
+                        best_overview = overview
+                        best_decision = decision
+                        best_score = score
+
+                if best_key is None or best_ts is None or best_overview is None or best_decision is None:
+                    await asyncio.sleep(0.05)
                     continue
 
-                task = await self.ask_task(overview)
-                if task is None:
-                    self.skip_streak += 1
-                    await asyncio.sleep(self.current_query_interval())
+                self.candidate_pool.pop(best_key, None)
+                task_payload = await self.ask_task(best_overview)
+                if task_payload is None:
+                    await asyncio.sleep(0.01)
                     continue
-
-                self.skip_streak = 0
 
                 record = TaskRecord(
-                    task_id=int(overview["task_id"]),
-                    overview=overview,
-                    task=task,
-                    pre_key=decision["pre_key"],
-                    pre_score=float(decision["score"]),
-                    pre_t_guard=float(decision["t_guard"]),
-                    pre_p_on_sla=float(decision["p_on_sla"]),
-                    pre_p_miss_timeout=float(decision["p_miss_timeout"]),
-                    pre_risk_cost=float(decision["risk_cost"]),
-                    query_ts=time.time(),
+                    task_id=int(best_overview["task_id"]),
+                    overview=best_overview,
+                    task=task_payload,
+                    pre_key=best_decision["pre_key"],
+                    pre_score=float(best_decision["score"]),
+                    pre_t_guard=float(best_decision["t_guard"]),
+                    pre_p_on_sla=float(best_decision["p_on_sla"]),
+                    pre_p_miss_timeout=float(best_decision["p_miss_timeout"]),
+                    pre_risk_cost=float(best_decision["risk_cost"]),
+                    query_ts=best_ts,
                     ask_ts=time.time(),
                     state="asked",
                 )
@@ -972,70 +993,31 @@ class ContestClient:
                 record.post_p_miss_timeout = float(post["p_miss_timeout"])
                 record.post_priority = float(post["priority"])
                 record.post_risk_cost = float(post["risk_cost"])
-                record.state = "queued"
+                record.state = "executing"
                 if post["freeze_admission"]:
                     self.admission_frozen_until = max(
                         self.admission_frozen_until,
                         time.time() + self.strategy.config.freeze_window_s,
                     )
-                self.queue.append(record.task_id)
+                await self.execution_sem.acquire()
+                task = asyncio.create_task(self.handle_task(record))
+                self.background.add(task)
+                task.add_done_callback(self.background.discard)
                 logger.info(
                     "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f backend_q=%.2f",
                     record.task_id,
-                    overview.get("eval_request_type"),
-                    overview.get("target_sla"),
+                    best_overview.get("eval_request_type"),
+                    best_overview.get("target_sla"),
                     record.pre_score,
                     record.post_score,
-                    len(self.queue),
+                    len(self.candidate_pool),
                     record.post_risk_cost,
                     self.current_state().backend_queue_factor,
                 )
             except Exception as exc:
-                logger.error("Dispatcher error: %s", exc)
-                await asyncio.sleep(0.5)
-            else:
-                await asyncio.sleep(self.current_query_interval())
-
-    async def scheduler_loop(self):
-        while not STOP:
-            if not self.queue:
+                logger.error("Bidder error: %s", exc)
                 await asyncio.sleep(0.05)
-                continue
-            if self.execution_sem.locked():
-                await asyncio.sleep(0.05)
-                continue
-            state = self.current_state()
-            hard_cap = self.strategy.config.backend_waiting_hard_cap_factor * max(1, self.strategy.config.execution_slots)
-            if state.backend_state_fresh and state.backend_waiting >= hard_cap:
-                await asyncio.sleep(0.05)
-                continue
-            record = self.pick_next_record(state)
-            if record is None:
-                await asyncio.sleep(0.05)
-                continue
-            await self.execution_sem.acquire()
-            task = asyncio.create_task(self.handle_task(record))
-            self.background.add(task)
-            task.add_done_callback(self.background.discard)
-
-    def pick_next_record(self, state: StrategyState) -> Optional[TaskRecord]:
-        if not self.queue:
-            return None
-        now = time.time()
-        best_index = None
-        best_priority = None
-        for idx, task_id in enumerate(self.queue):
-            record = self.records.get(task_id)
-            if record is None or record.state != "queued":
-                continue
-            priority = self.strategy.queue_priority(record, now, state)
-            if best_priority is None or priority > best_priority:
-                best_priority = priority
-                best_index = idx
-        if best_index is None:
-            return None
-        task_id = self.queue.pop(best_index)
-        return self.records.get(task_id)
+            await asyncio.sleep(0.01)
 
     async def handle_task(self, record: TaskRecord):
         record.state = "executing"
