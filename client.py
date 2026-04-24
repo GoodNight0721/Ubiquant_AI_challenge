@@ -211,8 +211,6 @@ class StrategyConfig:
     endgame_margin_s: float = 3.0
     freeze_window_s: float = 2.5
     backend_poll_interval_s: float = 0.5
-    probe_reject_threshold: int = 6
-    probe_min_gap_s: float = 15.0
     backend_waiting_hard_cap_factor: float = 2.0
     beta_queue: float = 0.8
     beta_kv_cache: float = 0.7
@@ -370,8 +368,6 @@ class StrategyEngine:
         self.stats = stats
         self.tokenizer = tokenizer
         self.contest_duration_s = contest_duration_s
-        self.reject_streaks: Dict[Tuple[Any, ...], int] = defaultdict(int)
-        self.last_probe_ts: Dict[Tuple[Any, ...], float] = {}
 
     def build_state(
         self,
@@ -429,10 +425,7 @@ class StrategyEngine:
         )
 
     def stop_taking_new_tasks(self, state: StrategyState) -> bool:
-        if state.contest_remaining_s is None:
-            return False
-        dynamic_margin = self.config.endgame_margin_s + 0.8 * state.queued_count + 0.5 * state.executing_count
-        return state.contest_remaining_s <= dynamic_margin
+        return False
 
     def _sampling_name(self, overview: Dict[str, Any]) -> str:
         return normalize_text(overview.get("eval_sampling_param", "") or "Deterministic") or "Deterministic"
@@ -589,26 +582,6 @@ class StrategyEngine:
         kv_excess = max(0.0, state.backend_kv_cache_usage - 0.7)
         return 1.0 + self.config.beta_queue * min(state.backend_queue_factor, 4.0) + self.config.beta_kv_cache * kv_excess
 
-    def _should_force_probe(
-        self,
-        key: Tuple[Any, ...],
-        stats: Optional[BucketStats],
-        state: StrategyState,
-    ) -> bool:
-        now = time.time()
-        if state.backend_queue_factor >= 2.5:
-            return False
-        if state.queued_count >= self.config.max_queue_backlog:
-            return False
-        if state.executing_count >= self.config.execution_slots:
-            return False
-        last_probe = self.last_probe_ts.get(key, 0.0)
-        if now - last_probe < self.config.probe_min_gap_s:
-            return False
-        if stats is None or stats.count <= 0:
-            return True
-        return self.reject_streaks.get(key, 0) >= self.config.probe_reject_threshold
-
     def _recovery_mode(self, state: StrategyState) -> bool:
         return state.queued_count == 0 and state.executing_count < self.config.execution_slots
 
@@ -617,15 +590,10 @@ class StrategyEngine:
 
     def pre_ask_decision(self, overview: Dict[str, Any], state: StrategyState) -> Dict[str, Any]:
         primary_key = self._overview_keys(overview)[0]
-        half_open_override = self._half_open_override(state)
-        if state.admission_frozen and not half_open_override:
+        if state.admission_frozen:
             return {"accept": False, "reason": "admission_frozen"}
-        if self.stop_taking_new_tasks(state):
-            return {"accept": False, "reason": "stop_taking"}
         if state.active_count >= self.config.admission_inventory_cap:
             return {"accept": False, "reason": "inventory_full"}
-        if state.queued_count >= self.config.max_queue_backlog:
-            return {"accept": False, "reason": "queue_full"}
 
         whitelist_ok, whitelist_reason = self._type_whitelist(overview, state)
         if not whitelist_ok:
@@ -636,11 +604,6 @@ class StrategyEngine:
             return {"accept": False, "reason": "risk_budget_exceeded"}
 
         default_time = self._default_preask_time(overview)
-        if state.contest_remaining_s is not None:
-            required = default_time + self.config.submit_buffer_s + self.config.endgame_margin_s
-            if state.contest_remaining_s <= required:
-                return {"accept": False, "reason": "contest_time_too_short"}
-
         _, stats = self.stats.get_pre(self._overview_keys(overview))
         prior_on = self._prior_on_sla(overview)
         prior_miss = self._prior_miss_timeout(overview, state)
@@ -666,23 +629,9 @@ class StrategyEngine:
         score -= penalty
         threshold = self._dynamic_threshold(state)
         accept = score >= threshold
-        half_open_applied = False
-        if not accept and half_open_override:
-            accept = True
-            half_open_applied = True
-        probe = False
-        if not accept and self._should_force_probe(primary_key, stats, state):
-            probe = True
-            accept = True
-        if accept:
-            self.reject_streaks[primary_key] = 0
-            if probe:
-                self.last_probe_ts[primary_key] = time.time()
-        else:
-            self.reject_streaks[primary_key] += 1
         return {
             "accept": accept,
-            "reason": "half_open_override" if half_open_applied else ("probe" if probe else ("score_ok" if score >= threshold else "score_too_low")),
+            "reason": "score_ok" if accept else "score_too_low",
             "score": score,
             "threshold": threshold,
             "t_guard": t_guard,
@@ -690,7 +639,6 @@ class StrategyEngine:
             "p_miss_timeout": p_miss,
             "risk_cost": risk_cost,
             "pre_key": primary_key,
-            "probe": probe,
         }
 
     def _token_count(self, text: str) -> int:
@@ -803,7 +751,7 @@ class StrategyEngine:
             "p_miss_timeout": p_miss,
             "priority": priority,
             "risk_cost": post_risk_cost,
-            "freeze_admission": (not self._recovery_mode(state)) and (p_miss >= 0.25 or state.queued_count >= self.config.max_queue_backlog),
+            "freeze_admission": (not self._recovery_mode(state)) and p_miss >= 0.25,
         }
 
     def queue_priority(self, record: TaskRecord, now: float, state: StrategyState) -> float:
@@ -823,7 +771,7 @@ class ContestClient:
         self.inference_url = f"http://127.0.0.1:{args.contestant_port}"
         self.token = args.token
         self.team_name = args.team_name
-        self.max_inflight = args.max_inflight
+        self.max_inflight = max(1, int(os.environ.get("CLIENT_EXECUTION_SLOTS", str(args.max_inflight))))
         self.query_interval = args.query_interval
         self.base_query_interval = args.query_interval
         self.skip_streak = 0
@@ -836,8 +784,8 @@ class ContestClient:
         self.tokenizer = AutoTokenizer.from_pretrained(model_path) if model_path else None
         duration_s = runtime_cfg.get("duration_s")
         self.contest_duration_s = float(duration_s) if duration_s else None
-        execution_slots = max(1, min(self.max_inflight, int(os.environ.get("CLIENT_EXECUTION_SLOTS", "2"))))
-        queue_cap = int(os.environ.get("CLIENT_MAX_QUEUE_BACKLOG", "2"))
+        execution_slots = self.max_inflight
+        queue_cap = execution_slots
         backend_poll_interval = float(os.environ.get("CLIENT_BACKEND_POLL_INTERVAL", "0.5"))
         self.stats = OnlineStats()
         self.strategy = StrategyEngine(
@@ -976,10 +924,6 @@ class ContestClient:
         while not STOP:
             try:
                 state = self.current_state()
-                if self.strategy.stop_taking_new_tasks(state):
-                    await asyncio.sleep(max(self.current_query_interval(), 0.2))
-                    continue
-
                 overview = await self.query_task()
                 if overview is None:
                     await asyncio.sleep(self.current_query_interval())
@@ -1040,7 +984,7 @@ class ContestClient:
                     )
                 self.queue.append(record.task_id)
                 logger.info(
-                    "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f probe=%s backend_q=%.2f",
+                    "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f backend_q=%.2f",
                     record.task_id,
                     overview.get("eval_request_type"),
                     overview.get("target_sla"),
@@ -1048,7 +992,6 @@ class ContestClient:
                     record.post_score,
                     len(self.queue),
                     record.post_risk_cost,
-                    decision.get("probe", False),
                     self.current_state().backend_queue_factor,
                 )
             except Exception as exc:
