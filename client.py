@@ -35,6 +35,17 @@ DEFAULT_SLA_SECONDS = {
     "Supreme": 0.5,
 }
 
+W_SLA_MULTIPLIER = {
+    "Bronze": 1.0,
+    "Silver": 1.2,
+    "Gold": 1.4,
+    "Platinum": 1.6,
+    "Diamond": 1.8,
+    "Stellar": 2.0,
+    "Glorious": 2.2,
+    "Supreme": 2.5,
+}
+
 
 def build_sla_seconds(runtime_cfg: Dict[str, Any]) -> Dict[str, float]:
     sla_seconds = dict(DEFAULT_SLA_SECONDS)
@@ -596,9 +607,6 @@ class StrategyEngine:
             return {"accept": False, "reason": whitelist_reason}
 
         risk_cost = self._risk_cost_overview(overview)
-        if state.risk_used + risk_cost > self.config.total_risk_budget:
-            return {"accept": False, "reason": "risk_budget_exceeded"}
-
         default_time = self._default_preask_time(overview)
         _, stats = self.stats.get_pre(self._overview_keys(overview))
         prior_on = self._prior_on_sla(overview)
@@ -607,34 +615,40 @@ class StrategyEngine:
         ewma = stats.ewma_latency_s if stats and stats.ewma_latency_s is not None else None
         t_guard = max(default_time, p75 or 0.0, ewma or 0.0, 0.35)
         t_guard *= self._latency_multiplier(state)
-        p_on = clamp01(p_on * math.exp(-self.config.gamma_queue * min(state.backend_queue_factor, 4.0)))
-        p_miss = clamp01(p_miss + self.config.delta_queue * min(state.backend_queue_factor, 4.0))
-        reward = float(overview.get("target_reward", 0.0) or 0.0)
-        capped_protocol_fail_rate = min(state.recent_protocol_fail_rate, 0.25)
-        capped_timeout_rate = min(state.recent_timeout_rate, 0.25)
-        penalty = (
-            0.01 * risk_cost
-            + 0.02 * state.queued_count
-            + 0.05 * min(state.backend_queue_factor, 3.0)
-            + 0.4 * capped_protocol_fail_rate
-            + 0.1 * capped_timeout_rate
+
+        official_sla = overview.get("target_sla", "Bronze")
+        candidates = [
+            (sla, seconds)
+            for sla, seconds in self.sla_seconds.items()
+            if seconds >= t_guard
+        ]
+        ideal_sla = min(candidates, key=lambda item: item[1])[0] if candidates else "Bronze"
+        ideal_time = self.sla_seconds.get(ideal_sla, 15.0)
+        official_time = self.sla_seconds.get(official_sla, 15.0)
+        bid_sla = ideal_sla if ideal_time <= official_time else official_sla
+        bid_time = self.sla_seconds.get(bid_sla, 15.0)
+
+        if t_guard <= bid_time:
+            p_on = 0.90
+        else:
+            p_on = 0.90 * math.exp(-1.5 * (t_guard - bid_time))
+
+        base_reward = float(overview.get("target_reward", 0.0) or 0.0)
+        real_reward = base_reward * (
+            W_SLA_MULTIPLIER.get(bid_sla, 1.0) / W_SLA_MULTIPLIER.get(official_sla, 1.0)
         )
-        if self._recovery_mode(state):
-            penalty *= 0.35
-        score = (reward * p_on - self.config.negative_reward_multiplier * reward * p_miss) / max(t_guard, 0.25)
-        score -= penalty
-        threshold = self._dynamic_threshold(state)
-        accept = score >= threshold
+        score = (real_reward * p_on) / max(t_guard, 0.25)
+        accept = score > 0.01
         return {
             "accept": accept,
             "reason": "score_ok" if accept else "score_too_low",
             "score": score,
-            "threshold": threshold,
             "t_guard": t_guard,
             "p_on_sla": p_on,
-            "p_miss_timeout": p_miss,
+            "p_miss_timeout": 1.0 - p_on,
             "risk_cost": risk_cost,
             "pre_key": primary_key,
+            "bid_sla": bid_sla,
         }
 
     def _token_count(self, text: str) -> int:
@@ -973,6 +987,7 @@ class ContestClient:
                     continue
 
                 self.candidate_pool.pop(best_key, None)
+                best_overview["target_sla"] = best_decision["bid_sla"]
                 task_payload = await self.ask_task(best_overview)
                 if task_payload is None:
                     await asyncio.sleep(0.01)
@@ -1015,7 +1030,7 @@ class ContestClient:
                     "[ACCEPT] task=%s type=%s sla=%s pre=%.3f post=%.3f q=%s risk=%.2f backend_q=%.2f",
                     record.task_id,
                     best_overview.get("eval_request_type"),
-                    best_overview.get("target_sla"),
+                    best_decision["bid_sla"],
                     record.pre_score,
                     record.post_score,
                     len(self.candidate_pool),
