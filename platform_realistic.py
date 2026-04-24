@@ -8,7 +8,7 @@ Design goals:
 - Protocol shape aligned with official dev doc:
   /register -> /query -> /ask -> /submit
 - Initial timing / TTL / inflight / query limit aligned with FAQ
-- Reads task pool WITH model_reference_* fields and scores locally
+- Reads task pool and scores locally
 - Supports all three request types:
   generate_until / loglikelihood / loglikelihood_rolling
 - Preliminary mode: no competition; ask succeeds if task still open and SLA matches
@@ -23,7 +23,7 @@ import time
 from collections import defaultdict, deque
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Set
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
@@ -38,7 +38,7 @@ BASE_DIR = Path(__file__).resolve().parent
 SIM_DIR = BASE_DIR / "sim_benchmark"
 
 STREAM_PATH = Path(os.environ.get("STREAM_PATH", SIM_DIR / "sim_stream.jsonl"))
-POOL_PATH = Path(os.environ.get("POOL_PATH", SIM_DIR / "sim_task_pool_with_ref.json"))
+POOL_PATH_ENV = os.environ.get("POOL_PATH", "")
 
 MOCK_PORT = int(os.environ.get("MOCK_PORT", "8003"))
 MOCK_SEED = int(os.environ.get("MOCK_SEED", "42"))
@@ -112,9 +112,61 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def load_json(path: Path) -> Dict[str, Any]:
+def load_json(path: Path) -> Any:
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def load_pool(path: Path) -> Dict[str, Dict[str, Any]]:
+    # 兼容 dict json / jsonl
+    if path.suffix.lower() == ".jsonl":
+        rows = load_jsonl(path)
+        pool: Dict[str, Dict[str, Any]] = {}
+        for row in rows:
+            overview = row.get("overview", {})
+            task_id = overview.get("task_id")
+            if task_id is None:
+                continue
+            pool[str(task_id)] = row
+        return pool
+
+    obj = load_json(path)
+    if isinstance(obj, dict):
+        return obj
+
+    if isinstance(obj, list):
+        pool: Dict[str, Dict[str, Any]] = {}
+        for row in obj:
+            overview = row.get("overview", {})
+            task_id = overview.get("task_id")
+            if task_id is None:
+                continue
+            pool[str(task_id)] = row
+        return pool
+
+    raise RuntimeError(f"Unsupported pool format: {path}")
+
+
+def resolve_pool_path() -> Path:
+    candidates: List[Path] = []
+
+    if POOL_PATH_ENV:
+        candidates.append(Path(POOL_PATH_ENV))
+
+    candidates.extend([
+        SIM_DIR / "sim_task_pool_with_ref.json",
+        SIM_DIR / "sim_task_pool.json",
+        SIM_DIR / "sim_task_pool.jsonl",
+    ])
+
+    for p in candidates:
+        if p.exists():
+            return p
+
+    raise RuntimeError(
+        "Missing task pool file. Tried: "
+        + ", ".join(str(x) for x in candidates)
+    )
 
 
 def now() -> float:
@@ -146,7 +198,8 @@ rate_limiter = SimpleRateLimiter()
 # =========================================================
 class RealisticMockPlatform:
     def __init__(self, stream_rows: List[Dict[str, Any]], task_pool: Dict[str, Dict[str, Any]]):
-        self.start_time = now()
+        self.start_time = None
+        self.started = False
 
         self.task_pool: Dict[int, Dict[str, Any]] = {}
         self.all_stream: List[Dict[str, Any]] = []
@@ -166,19 +219,35 @@ class RealisticMockPlatform:
             if not msgs:
                 continue
 
-            # Real environment guarantee: all messages in one task share the same type.
             if any(m.get("eval_request_type") != req_type for m in msgs):
                 continue
 
-            # Require references to exist for local realistic scoring.
             local_eval = full_task.get("_local_eval", {})
-            if req_type == "generate_until" and "model_reference_answer" not in local_eval:
-                continue
-            if req_type == "loglikelihood" and "model_reference_argmax_index" not in local_eval:
-                continue
-            if req_type == "loglikelihood_rolling" and "model_reference_rolling_logprob" not in local_eval:
-                continue
 
+            # 兼容新旧两种 _local_eval 结构
+            items = local_eval.get("items")
+            if isinstance(items, list) and items:
+                item0 = items[0]
+            else:
+                item0 = local_eval
+
+            # generate：题库 reference 在 item 里也算有效
+            if req_type == "generate_until":
+                if (
+                    "reference_answer" not in item0
+                    and "model_reference_answer" not in item0
+                ):
+                    continue
+
+            # loglikelihood：answer_index 在 item 里也算有效
+            if req_type == "loglikelihood":
+                if (
+                    "answer_index" not in item0
+                    and "model_reference_argmax_index" not in item0
+                ):
+                    continue
+
+            # rolling：允许没有 model ref，evaluator 会走兼容逻辑
             self.task_pool[task_id] = full_task
             self.all_stream.append(ov)
 
@@ -212,10 +281,16 @@ class RealisticMockPlatform:
         self._stop = True
 
     def _contest_time_over(self) -> bool:
+        if not self.started or self.start_time is None:
+            return False
         return CONTEST_DURATION_S > 0 and (now() - self.start_time) >= CONTEST_DURATION_S
 
     def _release_loop(self):
         while not self._stop:
+            if not self.started:
+                time.sleep(0.2)
+                continue
+
             if self._contest_time_over():
                 time.sleep(0.5)
                 continue
@@ -290,7 +365,6 @@ class RealisticMockPlatform:
             if len(self.inflight_by_user[token]) >= MAX_INFLIGHT_PER_USER:
                 raise HTTPException(400, "too_many_inflight")
 
-            # Preliminary round: no competition. If still open, it is yours.
             if task_id not in self.open_tasks:
                 return {"status": "closed"}
 
@@ -312,7 +386,6 @@ class RealisticMockPlatform:
             overview = msg["overview"]
             task_id = int(overview["task_id"])
 
-            # First submit only.
             if task_id in self.task_first_submit_kept:
                 return {"status": "ok", "duplicate": True}
 
@@ -393,9 +466,11 @@ class RealisticMockPlatform:
             for i, row in enumerate(rows, start=1):
                 row["rank"] = i
 
+            round_elapsed_s = 0.0 if self.start_time is None else round(now() - self.start_time, 3)
+
             return {
                 "timestamp": int(now()),
-                "round_elapsed_s": round(now() - self.start_time, 3),
+                "round_elapsed_s": round_elapsed_s,
                 "leaderboard": rows,
                 "open_tasks": len(self.open_tasks),
                 "pending_release": len(self.pending_release),
@@ -408,11 +483,11 @@ class RealisticMockPlatform:
 # =========================================================
 if not STREAM_PATH.exists():
     raise RuntimeError(f"Missing stream file: {STREAM_PATH}")
-if not POOL_PATH.exists():
-    raise RuntimeError(f"Missing pool file: {POOL_PATH}")
+
+POOL_PATH = resolve_pool_path()
 
 STREAM_ROWS = load_jsonl(STREAM_PATH)
-TASK_POOL_RAW = load_json(POOL_PATH)
+TASK_POOL_RAW = load_pool(POOL_PATH)
 
 engine = RealisticMockPlatform(STREAM_ROWS, TASK_POOL_RAW)
 
@@ -435,6 +510,15 @@ def root():
         "num_stream_rows_kept": len(engine.all_stream),
         "num_tasks_in_pool_kept": len(engine.task_pool),
     }
+
+
+@app.post("/start")
+def start_round():
+    with engine.lock:
+        if not engine.started:
+            engine.started = True
+            engine.start_time = now()
+    return {"status": "ok", "started": True}
 
 
 @app.post("/register")

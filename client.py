@@ -62,6 +62,7 @@ def build_sla_seconds(runtime_cfg: Dict[str, Any]) -> Dict[str, float]:
 
     return sla_seconds
 
+
 SLA_RISK = {
     "Bronze": 1.0,
     "Silver": 1.0,
@@ -824,6 +825,10 @@ class ContestClient:
         self.team_name = args.team_name
         self.max_inflight = args.max_inflight
         self.query_interval = args.query_interval
+        self.base_query_interval = args.query_interval
+        self.skip_streak = 0
+        self.max_query_interval = float(os.environ.get("CLIENT_MAX_QUERY_INTERVAL", "0.5"))
+        self.skip_backoff_factor = float(os.environ.get("CLIENT_SKIP_BACKOFF_FACTOR", "1.5"))
         self.request_timeout = aiohttp.ClientTimeout(total=args.http_timeout)
         self.session: aiohttp.ClientSession | None = None
         self.backend_monitor: Optional[BackendStateMonitor] = None
@@ -854,6 +859,10 @@ class ContestClient:
         self.scheduler_task: asyncio.Task | None = None
         self.started_at = time.time()
         self.admission_frozen_until = 0.0
+
+    def current_query_interval(self) -> float:
+        interval = self.base_query_interval * (self.skip_backoff_factor ** self.skip_streak)
+        return min(self.max_query_interval, interval)
 
     async def start(self):
         connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=60)
@@ -968,28 +977,38 @@ class ContestClient:
             try:
                 state = self.current_state()
                 if self.strategy.stop_taking_new_tasks(state):
-                    await asyncio.sleep(max(self.query_interval, 0.2))
+                    await asyncio.sleep(max(self.current_query_interval(), 0.2))
                     continue
+
                 overview = await self.query_task()
                 if overview is None:
-                    await asyncio.sleep(self.query_interval)
+                    await asyncio.sleep(self.current_query_interval())
                     continue
+
                 decision = self.strategy.pre_ask_decision(overview, state)
                 if not decision.get("accept"):
+                    self.skip_streak += 1
                     logger.info(
-                        "[SKIP] task=%s type=%s sla=%s reason=%s backend_q=%.2f",
+                        "[SKIP] task=%s type=%s sla=%s reason=%s backend_q=%.2f skip_streak=%s next_query_interval=%.3f",
                         overview.get("task_id"),
                         overview.get("eval_request_type"),
                         overview.get("target_sla"),
                         decision.get("reason"),
                         state.backend_queue_factor,
+                        self.skip_streak,
+                        self.current_query_interval(),
                     )
-                    await asyncio.sleep(self.query_interval)
+                    await asyncio.sleep(self.current_query_interval())
                     continue
+
                 task = await self.ask_task(overview)
                 if task is None:
-                    await asyncio.sleep(self.query_interval)
+                    self.skip_streak += 1
+                    await asyncio.sleep(self.current_query_interval())
                     continue
+
+                self.skip_streak = 0
+
                 record = TaskRecord(
                     task_id=int(overview["task_id"]),
                     overview=overview,
@@ -1036,7 +1055,7 @@ class ContestClient:
                 logger.error("Dispatcher error: %s", exc)
                 await asyncio.sleep(0.5)
             else:
-                await asyncio.sleep(self.query_interval)
+                await asyncio.sleep(self.current_query_interval())
 
     async def scheduler_loop(self):
         while not STOP:
@@ -1198,6 +1217,7 @@ class ContestClient:
 
     async def generate(self, prompt: str, gen_kwargs: Dict[str, Any]) -> str:
         assert self.session is not None
+
         def safe_float(name: str, default: float) -> float:
             value = gen_kwargs.get(name, default)
             if value is None:
@@ -1360,4 +1380,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -3,20 +3,45 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${VENV_DIR:-/tmp/contestant_env}"
+FORCE_REINSTALL="${FORCE_REINSTALL:-0}"
 
-echo "[setup.sh] Recreating virtual environment..."
-rm -rf "${VENV_DIR}"
-python3.12 -m venv "${VENV_DIR}"
+export PATH="$HOME/.local/bin:$PATH"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-/root/autodl-tmp/uv-cache}"
+mkdir -p "${UV_CACHE_DIR}"
+
+if [[ "${FORCE_REINSTALL}" == "1" ]]; then
+  echo "[setup.sh] FORCE_REINSTALL=1, removing ${VENV_DIR} ..."
+  rm -rf "${VENV_DIR}"
+fi
+
+if [[ ! -d "${VENV_DIR}" ]]; then
+  echo "[setup.sh] Creating virtual environment at ${VENV_DIR} ..."
+  python3.12 -m venv "${VENV_DIR}"
+else
+  echo "[setup.sh] Reusing existing virtual environment at ${VENV_DIR} ..."
+fi
+
 source "${VENV_DIR}/bin/activate"
 
-echo "[setup.sh] Installing vLLM 0.19.0 with multi-index resolution..."
-uv pip install \
-  --index-strategy unsafe-best-match \
-  --extra-index-url https://download.pytorch.org/whl/cu128 \
-  "vllm==0.19.0"
+python -m pip install --upgrade pip
 
-echo "[setup.sh] Installing remaining dependencies..."
-uv pip install -r "${ROOT_DIR}/requirements.txt"
+if ! python -c "import vllm" >/dev/null 2>&1; then
+  echo "[setup.sh] Installing vLLM 0.19.0 with multi-index resolution..."
+  uv pip install \
+    --index-strategy unsafe-best-match \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    --extra-index-url https://download.pytorch.org/whl/cu128 \
+    "vllm==0.19.0"
+else
+  echo "[setup.sh] vLLM already installed, skipping."
+fi
+
+if [[ -f "${ROOT_DIR}/requirements.txt" ]]; then
+  echo "[setup.sh] Installing remaining dependencies..."
+  uv pip install \
+    -i https://pypi.tuna.tsinghua.edu.cn/simple \
+    -r "${ROOT_DIR}/requirements.txt"
+fi
 
 echo "[setup.sh] Final resolved versions:"
 python - <<'PY'

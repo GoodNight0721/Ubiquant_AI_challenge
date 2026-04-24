@@ -1,0 +1,84 @@
+# Python / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+/tmp/
+tmp/
+contestant_env/
+
+# Logs
+*.log
+server.log
+client.log
+platform_test.log
+submission_test.log
+
+# Runtime pid / temp
+.server.pid
+.client.pid
+*.pid
+*.tmp
+*.swp
+*.swo
+
+# OS / editor
+.DS_Store
+__MACOSX/
+Thumbs.db
+.idea/
+
+# Archives / submissions
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+submission/
+submission.zip
+submission_clean.zip
+sim_benchmark.zip
+132/
+
+# Large model/data/checkpoint files
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.jsonl
+checkpoints/
+outputs/
+data/
+models/
+model/
+/mnt/
+/root/autodl-tmp/
+
+# Benchmark generated outputs
+sim_benchmark*/logs/
+sim_benchmark*/outputs/
+sim_benchmark*/results/
+sim_benchmark*/__pycache__/
+sim_benchmark*/stats.json
+sim_benchmark*/sim_raw_tasks.jsonl
+sim_benchmark*/sim_task_pool.jsonl
+sim_benchmark*/sim_task_pool.json
+sim_benchmark*/sim_task_pool_with_ref.json
+sim_benchmark*/sim_stream.jsonl
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+id_dsa*
