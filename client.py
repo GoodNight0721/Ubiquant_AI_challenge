@@ -580,7 +580,7 @@ class StrategyEngine:
         weight = min(0.75, stats.count / 20.0)
         on_rate = (1.0 - weight) * prior_on + weight * stats.rate("on_sla_count", prior_on)
         miss_rate = (1.0 - weight) * prior_miss + weight * stats.rate("miss_timeout_count", prior_miss)
-        return clamp01(on_rate), clamp01(miss_rate), stats.quantile(0.75)
+        return clamp01(on_rate), clamp01(miss_rate), stats.quantile(0.50)
 
     def _latency_multiplier(self, state: StrategyState) -> float:
         kv_excess = max(0.0, state.backend_kv_cache_usage - 0.8)
