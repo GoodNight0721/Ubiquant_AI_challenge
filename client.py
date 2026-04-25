@@ -229,8 +229,8 @@ class StrategyConfig:
     freeze_window_s: float = 2.5
     backend_poll_interval_s: float = 0.5
     backend_waiting_hard_cap_factor: float = 2.0
-    beta_queue: float = 0.8
-    beta_kv_cache: float = 0.7
+    beta_queue: float = 0.5
+    beta_kv_cache: float = 0.3
     gamma_queue: float = 0.35
     delta_queue: float = 0.08
 
@@ -512,7 +512,7 @@ class StrategyEngine:
         base = {
             "loglikelihood": 0.5,
             "loglikelihood_rolling": 1.0,
-            "generate_until": 1.5,
+            "generate_until": 1.2,
         }.get(req_type, 1.5)
         reward_scale = max(0.8, math.sqrt(max(reward, 0.1) / 2.2))
         sampling_scale = 1.0
@@ -583,7 +583,7 @@ class StrategyEngine:
         return clamp01(on_rate), clamp01(miss_rate), stats.quantile(0.75)
 
     def _latency_multiplier(self, state: StrategyState) -> float:
-        kv_excess = max(0.0, state.backend_kv_cache_usage - 0.7)
+        kv_excess = max(0.0, state.backend_kv_cache_usage - 0.8)
         return 1.0 + self.config.beta_queue * min(state.backend_queue_factor, 4.0) + self.config.beta_kv_cache * kv_excess
 
     def _recovery_mode(self, state: StrategyState) -> bool:
@@ -1006,7 +1006,7 @@ class ContestClient:
                 continue
             t_guard = max(record.post_t_guard or record.pre_t_guard, 0.25)
             t_remain = t_guard - (now - record.start_exec_ts)
-            t_trigger = min(0.8, t_guard * 0.4)
+            t_trigger = min(1.0, t_guard * 0.4)
             if t_remain <= t_trigger:
                 record.lookahead_triggered = True
                 virtual_slots += 1
@@ -1358,7 +1358,7 @@ def make_args() -> argparse.Namespace:
     parser.add_argument("--contestant-port", type=int, required=True)
     parser.add_argument("--token", type=str, required=True)
     parser.add_argument("--team-name", type=str, required=True)
-    parser.add_argument("--max-inflight", type=int, default=2)
+    parser.add_argument("--max-inflight", type=int, default=3)
     parser.add_argument("--query-interval", type=float, default=0.05)
     parser.add_argument("--http-timeout", type=float, default=60.0)
     return parser.parse_args()

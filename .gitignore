@@ -32,6 +32,7 @@ submission_test.log
 
 # OS / editor
 .DS_Store
+._*
 __MACOSX/
 Thumbs.db
 .idea/
@@ -74,6 +75,8 @@ sim_benchmark*/sim_task_pool.jsonl
 sim_benchmark*/sim_task_pool.json
 sim_benchmark*/sim_task_pool_with_ref.json
 sim_benchmark*/sim_stream.jsonl
+sim_benchmark*/shuffled_task_pool.jsonl
+sim_benchmark*/shuffled_task_pool_with_ref.jsonl
 
 # Secrets / local env
 .env
