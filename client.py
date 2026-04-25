@@ -656,6 +656,13 @@ class StrategyEngine:
             W_SLA_MULTIPLIER.get(bid_sla, 1.0) / W_SLA_MULTIPLIER.get(official_sla, 1.0)
         )
         score = (real_reward * p_on) / max(t_guard, 0.25)
+        # === BEGIN: 时间衰减机制 (Time Decay) ===
+        # 针对 2s 生命周期，优先抢夺最新放出的任务
+        discovery_age = time.time() - overview.get('discovered_at', time.time())
+        discovery_age = max(0.0, discovery_age) # 防止时钟漂移出现负数
+        time_decay = math.exp(-0.3 * discovery_age)
+        score *= time_decay
+        # === END: 时间衰减机制 ===
         accept = score > 0.01
         return {
             "accept": accept,
