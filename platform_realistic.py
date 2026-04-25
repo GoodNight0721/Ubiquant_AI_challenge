@@ -41,7 +41,7 @@ from evaluator import evaluate_task
 BASE_DIR = Path(__file__).resolve().parent
 SIM_DIR = BASE_DIR / "sim_benchmark"
 
-STREAM_PATH = Path(os.environ.get("STREAM_PATH", SIM_DIR / "sim_stream.jsonl"))
+STREAM_PATH = Path(os.environ.get("STREAM_PATH", SIM_DIR / "shuffled_stream.jsonl"))
 POOL_PATH_ENV = os.environ.get("POOL_PATH", "")
 
 MOCK_PORT = int(os.environ.get("MOCK_PORT", "8003"))
