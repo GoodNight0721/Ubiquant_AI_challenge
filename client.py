@@ -614,6 +614,25 @@ class StrategyEngine:
         ewma = stats.ewma_latency_s if stats and stats.ewma_latency_s is not None else None
         t_guard = max(default_time, p75 or 0.0, ewma or 0.0, 0.35)
         t_guard *= self._latency_multiplier(state)
+        # === BEGIN: 动态饥饿激进机制 (Desperation Multiplier) ===
+        win_rate = self.stats.win_rate
+        desperation_mult = 1.0
+        if win_rate < 0.02:
+            desperation_mult = 0.05
+        elif win_rate < 0.03:
+            desperation_mult = 0.10
+        elif win_rate < 0.035:
+            desperation_mult = 0.16
+        elif win_rate < 0.04:
+            desperation_mult = 0.32
+        elif win_rate < 0.05:
+            desperation_mult = 0.64
+        elif win_rate < 0.08:
+            desperation_mult = 0.80
+        
+        # 应用乘数，设定 0.1 秒绝对物理底线，防止 ZeroDivisionError
+        t_guard = max(0.1, t_guard * desperation_mult)
+        # === END: 动态饥饿激进机制 ===
 
         official_sla = overview.get("target_sla", "Bronze")
         candidates = [
@@ -973,7 +992,7 @@ class ContestClient:
                 win_rate = self.stats.win_rate
                 if len(self.execution_buffer) > self.max_inflight * 1.5:
                     win_rate = 1.0
-                bid_count = min(math.ceil(final_available / win_rate), final_available + 4)
+                bid_count = math.ceil(final_available / win_rate)
                 inventory_cap = self.max_inflight + virtual_slots
                 scored: List[Tuple[float, str, float, Dict[str, Any], Dict[str, Any]]] = []
                 for task_id, (ts, overview) in list(self.candidate_pool.items()):
