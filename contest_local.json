@@ -1,7 +1,0 @@
-{
-  "platform_url": "http://127.0.0.1:8003",
-  "model_name": "Qwen3-32B",
-  "model_path": "/models/preset/Qwen/Qwen3-32B/v1.0",
-  "contestant_port": 9000,
-  "duration_s": 600
-}

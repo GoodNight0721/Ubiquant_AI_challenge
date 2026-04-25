@@ -81,6 +81,7 @@ sim_benchmark*/shuffled_task_pool_with_ref.jsonl
 # Secrets / local env
 .env
 .env.*
+contest_local.json
 *.pem
 *.key
 id_rsa*
