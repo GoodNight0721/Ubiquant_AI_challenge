@@ -973,7 +973,7 @@ class ContestClient:
                 win_rate = self.stats.win_rate
                 if len(self.execution_buffer) > self.max_inflight * 1.5:
                     win_rate = 1.0
-                bid_count = min(math.ceil(final_available / win_rate), final_available + 1)
+                bid_count = math.ceil(final_available / win_rate)
                 inventory_cap = self.max_inflight + virtual_slots
                 scored: List[Tuple[float, str, float, Dict[str, Any], Dict[str, Any]]] = []
                 for task_id, (ts, overview) in list(self.candidate_pool.items()):
