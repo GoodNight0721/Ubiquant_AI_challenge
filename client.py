@@ -808,10 +808,6 @@ class ContestClient:
         self.team_name = args.team_name
         self.max_inflight = max(1, int(os.environ.get("CLIENT_EXECUTION_SLOTS", str(args.max_inflight))))
         self.query_interval = args.query_interval
-        self.base_query_interval = args.query_interval
-        self.skip_streak = 0
-        self.max_query_interval = float(os.environ.get("CLIENT_MAX_QUERY_INTERVAL", "0.5"))
-        self.skip_backoff_factor = float(os.environ.get("CLIENT_SKIP_BACKOFF_FACTOR", "1.5"))
         self.request_timeout = aiohttp.ClientTimeout(total=args.http_timeout)
         self.session: aiohttp.ClientSession | None = None
         self.backend_monitor: Optional[BackendStateMonitor] = None
@@ -970,7 +966,7 @@ class ContestClient:
             except Exception as exc:
                 logger.error("Radar error: %s", exc)
             elapsed = time.time() - start_time
-            sleep_time = max(0.0, 0.03125 - elapsed)
+            sleep_time = max(0.0, self.query_interval - elapsed)
             if sleep_time > 0:
                 await asyncio.sleep(sleep_time)
 
@@ -1385,7 +1381,7 @@ def make_args() -> argparse.Namespace:
     parser.add_argument("--token", type=str, required=True)
     parser.add_argument("--team-name", type=str, required=True)
     parser.add_argument("--max-inflight", type=int, default=3)
-    parser.add_argument("--query-interval", type=float, default=0.05)
+    parser.add_argument("--query-interval", type=float, default=0.03125)
     parser.add_argument("--http-timeout", type=float, default=60.0)
     return parser.parse_args()
 
