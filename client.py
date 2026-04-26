@@ -487,8 +487,6 @@ class StrategyEngine:
     def _type_whitelist(self, overview: Dict[str, Any], state: StrategyState) -> Tuple[bool, str]:
         req_type = overview.get("eval_request_type", "")
         sla = overview.get("target_sla", "")
-        if req_type == "generate_until":
-            return False, "generate_until_disabled"
         if sla in {"Glorious", "Supreme"}:
             return False, "cold_block_high_sla"
         if req_type == "loglikelihood":
