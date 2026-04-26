@@ -17,6 +17,7 @@ export CONTESTANT_PORT="${CONTESTANT_PORT:-9000}"
 export PLATFORM_URL="${PLATFORM_URL:-http://10.0.0.1:8003}"
 export MODEL_PATH="${MODEL_PATH:-/mnt/model/Qwen3-32B}"
 export CONFIG_PATH="${CONFIG_PATH:-/mnt/config/contest.json}"
+RUN_MODE="${RUN_MODE:-all}"
 export TEAM_NAME="啊对对对队"
 export TEAM_TOKEN="763d6c21948d1fc1acdea211978e826d"
 export INFERENCE_URL="http://127.0.0.1:${CONTESTANT_PORT}"
@@ -51,6 +52,7 @@ CLIENT_SKIP_BACKOFF_FACTOR="${CLIENT_SKIP_BACKOFF_FACTOR:-1.0}"
 CLIENT_BACKEND_POLL_INTERVAL="${CLIENT_BACKEND_POLL_INTERVAL:-0.5}"
 CLIENT_BACKEND_METRICS_URL="${CLIENT_BACKEND_METRICS_URL:-http://127.0.0.1:${CONTESTANT_PORT}/metrics}"
 export ATTENTION_BACKEND TENSOR_PARALLEL_SIZE GPU_MEMORY_UTILIZATION MAX_MODEL_LEN
+export RUN_MODE
 export CLIENT_MAX_INFLIGHT CLIENT_EXECUTION_SLOTS CLIENT_MAX_QUEUE_BACKLOG CLIENT_QUERY_INTERVAL
 export CLIENT_MAX_QUERY_INTERVAL CLIENT_SKIP_BACKOFF_FACTOR
 export CLIENT_BACKEND_POLL_INTERVAL CLIENT_BACKEND_METRICS_URL
@@ -65,6 +67,7 @@ echo "[run.sh] Python=$(python3.12 --version 2>/dev/null || python --version)"
 echo "[run.sh] ATTENTION_BACKEND=${ATTENTION_BACKEND}"
 echo "[run.sh] TENSOR_PARALLEL_SIZE=${TENSOR_PARALLEL_SIZE}"
 echo "[run.sh] GPU_MEMORY_UTILIZATION=${GPU_MEMORY_UTILIZATION}"
+echo "[run.sh] RUN_MODE=${RUN_MODE}"
 echo "[run.sh] CLIENT_MAX_INFLIGHT=${CLIENT_MAX_INFLIGHT}"
 echo "[run.sh] CLIENT_EXECUTION_SLOTS=${CLIENT_EXECUTION_SLOTS}"
 echo "[run.sh] CLIENT_MAX_QUEUE_BACKLOG=${CLIENT_MAX_QUEUE_BACKLOG}"
@@ -119,6 +122,10 @@ cleanup_gpu_workers() {
   done < <(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader,nounits 2>/dev/null || true)
 }
 
+inference_ready() {
+  command -v curl >/dev/null 2>&1 && curl -fsS "http://127.0.0.1:${CONTESTANT_PORT}/v1/models" >/dev/null 2>&1
+}
+
 cleanup() {
   local exit_code=$?
   [[ -n "${CLIENT_PID:-}" ]] && kill "${CLIENT_PID}" 2>/dev/null || true
@@ -129,25 +136,44 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-cleanup_pid_file "${SERVER_PID_FILE}"
+if [[ "${RUN_MODE}" != "model" && "${RUN_MODE}" != "all" ]]; then
+  echo "[run.sh] invalid RUN_MODE=${RUN_MODE}; expected model or all" >&2
+  exit 2
+fi
+
+SERVER_ALREADY_READY=0
+SERVER_PID=""
+CLIENT_PID=""
+if inference_ready; then
+  echo "[run.sh] existing inference server detected, skip starting vLLM"
+  SERVER_ALREADY_READY=1
+  rm -f "${SERVER_PID_FILE}"
+else
+  echo "[run.sh] no existing server, starting vLLM"
+  cleanup_pid_file "${SERVER_PID_FILE}"
+fi
 cleanup_pid_file "${CLIENT_PID_FILE}"
 pkill -f "${ROOT_DIR}/client.py" 2>/dev/null || true
-cleanup_gpu_workers
-: > "${SERVER_LOG}"
+if [[ "${SERVER_ALREADY_READY}" == "0" ]]; then
+  cleanup_gpu_workers
+  : > "${SERVER_LOG}"
+fi
 : > "${CLIENT_LOG}"
 
-python3.12 -m vllm.entrypoints.openai.api_server \
-  --model "${MODEL_PATH}" \
-  --host 0.0.0.0 \
-  --port "${CONTESTANT_PORT}" \
-  --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
-  --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}" \
-  --max-model-len "${MAX_MODEL_LEN}" \
-  --disable-custom-all-reduce \
-  --attention-backend "${ATTENTION_BACKEND}" \
-  >"${SERVER_LOG}" 2>&1 &
-SERVER_PID=$!
-echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
+if [[ "${SERVER_ALREADY_READY}" == "0" ]]; then
+  python3.12 -m vllm.entrypoints.openai.api_server \
+    --model "${MODEL_PATH}" \
+    --host 0.0.0.0 \
+    --port "${CONTESTANT_PORT}" \
+    --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
+    --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION}" \
+    --max-model-len "${MAX_MODEL_LEN}" \
+    --disable-custom-all-reduce \
+    --attention-backend "${ATTENTION_BACKEND}" \
+    >"${SERVER_LOG}" 2>&1 &
+  SERVER_PID=$!
+  echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
+fi
 
 python3.12 - "${CONTESTANT_PORT}" <<'PY'
 import json
@@ -178,6 +204,17 @@ print(f"server did not become ready in time: {last_error}", file=sys.stderr)
 sys.exit(1)
 PY
 
+if [[ "${RUN_MODE}" == "model" ]]; then
+  echo "[run.sh] RUN_MODE=model, inference server is ready; client will not start."
+  if [[ -n "${SERVER_PID}" ]]; then
+    wait "${SERVER_PID}"
+  else
+    while true; do
+      sleep 3600
+    done
+  fi
+fi
+
 python3.12 "${ROOT_DIR}/client.py" \
   --platform-url "${PLATFORM_URL}" \
   --contestant-port "${CONTESTANT_PORT}" \
@@ -189,5 +226,9 @@ python3.12 "${ROOT_DIR}/client.py" \
 CLIENT_PID=$!
 echo "${CLIENT_PID}" > "${CLIENT_PID_FILE}"
 
-wait -n "${SERVER_PID}" "${CLIENT_PID}"
+if [[ -n "${SERVER_PID}" ]]; then
+  wait -n "${SERVER_PID}" "${CLIENT_PID}"
+else
+  wait "${CLIENT_PID}"
+fi
 
