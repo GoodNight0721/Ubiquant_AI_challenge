@@ -616,23 +616,14 @@ class StrategyEngine:
         ewma = stats.ewma_latency_s if stats and stats.ewma_latency_s is not None else None
         t_guard = max(default_time, p75 or 0.0, ewma or 0.0, 0.35)
         t_guard *= self._latency_multiplier(state)
-        # === BEGIN: 动态饥饿激进机制 (Desperation Multiplier) ===
-        win_rate = self.stats.win_rate
-        desperation_mult = 1.0
-        if win_rate < 0.02:
-            desperation_mult = 0.30  # 原为 0.05，大幅提高底线，保留两成敬畏
-        elif win_rate < 0.03:
-            desperation_mult = 0.50  # 原为 0.10
-        elif win_rate < 0.04:
-            desperation_mult = 0.6  # 原为 0.16/0.32
-        elif win_rate < 0.06:
-            desperation_mult = 0.9  # 原为 0.64 (扩大触发范围至 6%)
-        elif win_rate < 0.08:
-            desperation_mult = 1  # 原为 0.80
+        # === BEGIN: 极简饥饿防爆仓机制 (Minimal Desperation) ===
+        # 平时完全信任 p50，仅在面临断崖式饥饿 (< 2%) 时强行减半预期耗时
+        if self.stats.win_rate < 0.02:
+            t_guard *= 0.50
         
-        # 应用乘数，设定 0.1 秒绝对物理底线，防止 ZeroDivisionError
-        t_guard = max(0.1, t_guard * desperation_mult)
-        # === END: 动态饥饿激进机制 ===
+        # 设定 0.1 秒绝对物理底线，防止 ZeroDivisionError
+        t_guard = max(0.1, t_guard)
+        # === END: 极简饥饿防爆仓机制 ===
 
         official_sla = overview.get("target_sla", "Bronze")
         candidates = [
