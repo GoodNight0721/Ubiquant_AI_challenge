@@ -837,7 +837,6 @@ class ContestClient:
         connector = aiohttp.TCPConnector(limit=100, ttl_dns_cache=60)
         self.session = aiohttp.ClientSession(timeout=self.request_timeout, connector=connector)
         logger.info("Async HTTP Pool initialized. limit=100")
-        await self.register()
         await self.wait_inference_ready()
         metrics_url = os.environ.get("CLIENT_BACKEND_METRICS_URL", f"{self.inference_url}/metrics")
         self.backend_monitor = BackendStateMonitor(
