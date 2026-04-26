@@ -137,7 +137,7 @@ cleanup_gpu_workers
 : > "${CLIENT_LOG}"
 
 python3.12 -m vllm.entrypoints.openai.api_server \
-  --model "${MODEL_PATH}" \
+  --model /models/preset/Qwen/Qwen3-32B-FP8/v1.0 \
   --host 0.0.0.0 \
   --port "${CONTESTANT_PORT}" \
   --tensor-parallel-size "${TENSOR_PARALLEL_SIZE}" \
@@ -145,6 +145,7 @@ python3.12 -m vllm.entrypoints.openai.api_server \
   --max-model-len "${MAX_MODEL_LEN}" \
   --disable-custom-all-reduce \
   --attention-backend "${ATTENTION_BACKEND}" \
+  --kv-cache-dtype fp8 \
   >"${SERVER_LOG}" 2>&1 &
 SERVER_PID=$!
 echo "${SERVER_PID}" > "${SERVER_PID_FILE}"
