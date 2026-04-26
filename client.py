@@ -487,6 +487,8 @@ class StrategyEngine:
     def _type_whitelist(self, overview: Dict[str, Any], state: StrategyState) -> Tuple[bool, str]:
         req_type = overview.get("eval_request_type", "")
         sla = overview.get("target_sla", "")
+        if req_type == "generate_until":
+            return False, "generate_until_disabled"
         if sla in {"Glorious", "Supreme"}:
             return False, "cold_block_high_sla"
         if req_type == "loglikelihood":
@@ -510,10 +512,10 @@ class StrategyEngine:
         reward = float(overview.get("target_reward", 1.0) or 1.0)
         sampling = self._sampling_name(overview)
         base = {
-            "loglikelihood": 0.5,
-            "loglikelihood_rolling": 1.0,
-            "generate_until": 1.2,
-        }.get(req_type, 1.5)
+            "loglikelihood": 0.8,
+            "loglikelihood_rolling": 1.5,
+            "generate_until": 2.5,
+        }.get(req_type, 2.5)
         reward_scale = max(0.8, math.sqrt(max(reward, 0.1) / 2.2))
         sampling_scale = 1.0
         if req_type == "generate_until":
@@ -618,17 +620,15 @@ class StrategyEngine:
         win_rate = self.stats.win_rate
         desperation_mult = 1.0
         if win_rate < 0.02:
-            desperation_mult = 0.05
+            desperation_mult = 0.30  # 原为 0.05，大幅提高底线，保留两成敬畏
         elif win_rate < 0.03:
-            desperation_mult = 0.10
-        elif win_rate < 0.035:
-            desperation_mult = 0.16
+            desperation_mult = 0.50  # 原为 0.10
         elif win_rate < 0.04:
-            desperation_mult = 0.32
-        elif win_rate < 0.05:
-            desperation_mult = 0.64
+            desperation_mult = 0.6  # 原为 0.16/0.32
+        elif win_rate < 0.06:
+            desperation_mult = 0.9  # 原为 0.64 (扩大触发范围至 6%)
         elif win_rate < 0.08:
-            desperation_mult = 0.80
+            desperation_mult = 1  # 原为 0.80
         
         # 应用乘数，设定 0.1 秒绝对物理底线，防止 ZeroDivisionError
         t_guard = max(0.1, t_guard * desperation_mult)
@@ -995,7 +995,7 @@ class ContestClient:
                 win_rate = self.stats.win_rate
                 if len(self.execution_buffer) > self.max_inflight * 1.5:
                     win_rate = 1.0
-                bid_count = math.ceil(final_available / win_rate)
+                bid_count = min(math.ceil(final_available / win_rate), final_available + 4)
                 inventory_cap = self.max_inflight + virtual_slots
                 scored: List[Tuple[float, str, float, Dict[str, Any], Dict[str, Any]]] = []
                 for task_id, (ts, overview) in list(self.candidate_pool.items()):
